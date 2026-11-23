@@ -12,6 +12,19 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 import kr_ipo_autosell as A  # noqa: E402
 
+def test_isolation_registered_and_manifest_reads_ledger(tmp_path):
+    import json
+    import risk_manager
+    assert A.SOURCE in risk_manager.ISOLATED_STRATEGY_SOURCES
+    assert risk_manager.KR_IPO_AUTOSELL_SOURCE == A.SOURCE
+    fp = tmp_path / "l.jsonl"
+    fp.write_text("\n".join(json.dumps(r) for r in (
+        {"kind": "position", "ticker": "123450", "status": "OPEN"},
+        {"kind": "order", "ticker": "123450", "side": "sell", "order_no": "0001"})), encoding="utf-8")
+    m = risk_manager.kr_ipo_autosell_manifest(fp)
+    assert m["open_tickers"] == frozenset({"123450"}) and m["order_nos"] == frozenset({"0001"})
+
+
 IPO = [
     {"corp_name": "디티에스(구.동양티에스)", "listing_date": "2026-11-20", "offer_price": 18500.0, "spac": False},
     {"corp_name": "에스에프씨 (유가)", "listing_date": "2026-11-20", "offer_price": None, "spac": False},

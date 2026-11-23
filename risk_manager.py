@@ -48,6 +48,8 @@ ISOLATED_STRATEGY_SOURCES = frozenset({
     "kr_panic_etf_micro",
     # 2026-10-30: KR 지수 정기변경 편입(발표 다음 시가 매수 → 효력일 전 종가 청산). 청산은 전용 도구만 한다.
     "kr_index_inclusion",
+    # 2026-11-23: 공모주 균등배정 상장일 시초가 자동 매도(tools/kr_ipo_autosell.py). 매도는 전용 도구만 한다.
+    "kr_ipo_autosell",
 })
 
 US_EARNINGS_T1_SOURCE = "us_earnings_t1"
@@ -126,6 +128,15 @@ _KR_INDEX_INCLUSION_LEDGER = __import__("pathlib").Path(__file__).resolve().pare
 def kr_index_inclusion_manifest(path=None) -> dict:
     """KR 지수 정기변경 편입 실전 원장(tools/kr_index_inclusion_live.py)의 보유 티커·주문번호. 원장 형식은 T1과 같다."""
     return us_earnings_t1_manifest(path if path else _KR_INDEX_INCLUSION_LEDGER)
+
+
+KR_IPO_AUTOSELL_SOURCE = "kr_ipo_autosell"
+_KR_IPO_AUTOSELL_LEDGER = __import__("pathlib").Path(__file__).resolve().parent / "data" / "shadow" / "kr_ipo_autosell_live.jsonl"
+
+
+def kr_ipo_autosell_manifest(path=None) -> dict:
+    """공모주 자동 매도 원장(tools/kr_ipo_autosell.py)의 보유 티커·주문번호. 원장 형식은 T1과 같다."""
+    return us_earnings_t1_manifest(path if path else _KR_IPO_AUTOSELL_LEDGER)
 
 # Generic advisor state must never own an isolated sleeve.  Keep this list in
 # the same module as ISOLATED_STRATEGY_SOURCES so runtime cleanup, preflight,
