@@ -51,6 +51,7 @@ START_CFG = ROOT / "config" / "v2_start_config.json"
 HOLD = 5
 SOURCE = "kr_buyback_canary"
 MARKET_BUFFER = 1.30          # 시장가 매수 증거금은 상한가 기준 — 전일 종가 × 1.3까지 현금 확인
+MIN_DOWNSIZE_KRW = 100_000    # 현금 부족으로 수량을 줄일 때의 최소 주문 금액(이전 건당 금액)
 KEYS = ["KR_BUYBACK_CANARY_ENABLED", "KR_BUYBACK_CANARY_ORDER_KRW", "KR_BUYBACK_CANARY_MAX_OPEN",
         "KR_BUYBACK_CANARY_LOSS_LIMIT_KRW"]
 KST = timezone(timedelta(hours=9))
@@ -181,7 +182,11 @@ def plan_buys(sigs: list[dict], cfg: dict, open_pos: dict, held: set, cash: floa
             notes.append(f"{tk}: 1주({px:,.0f}원)가 건당 한도 초과"); continue
         need = qty * px * MARKET_BUFFER
         if need > cash:
-            notes.append(f"{tk}: 주문가능현금 부족({cash:,.0f} < {need:,.0f})"); continue
+            # 11-23 건당 40만 확대: 현금이 모자라면 살 수 있는 수량으로 줄인다(줄인 금액이 MIN_DOWNSIZE_KRW 미만이면 건너뜀).
+            q2 = int(math.floor(cash / (px * MARKET_BUFFER)))
+            if q2 < 1 or q2 * px < MIN_DOWNSIZE_KRW:
+                notes.append(f"{tk}: 주문가능현금 부족({cash:,.0f} < {need:,.0f})"); continue
+            qty, need = q2, q2 * px * MARKET_BUFFER
         cash -= need
         room -= 1
         plans.append({"ticker": tk, "name": s.get("corp_name"), "qty": qty, "close_D": px, "rule": s.get("rule"),

@@ -42,6 +42,16 @@ def test_plan_orders_by_dvol_and_respects_slots_cash_held():
     assert plans == [] and "현금 부족" in notes[0]                                    # 10주 × 1만 × 1.3 = 13만 > 5만
 
 
+def test_plan_downsizes_to_cash_when_short_but_not_below_minimum():
+    cfg = {**CFG, "order_krw": 400_000, "max_open": 4}
+    plans, notes = c.plan_buys([_sig("A", 10_000, 9e9)], cfg, {}, set(), cash=260_000, realized=0)
+    assert [(p["ticker"], p["qty"], p["cost_krw"]) for p in plans] == [("A", 20, 200_000)]   # 40주 → 26만 ÷ 1.3만 = 20주
+    plans, notes = c.plan_buys([_sig("A", 10_000, 9e9)], cfg, {}, set(), cash=120_000, realized=0)
+    assert plans == [] and "현금 부족" in notes[0]                                    # 9주 = 9만 < 최소 10만
+    plans, _ = c.plan_buys([_sig("A", 10_000, 9e9), _sig("B", 10_000, 5e9)], cfg, {}, set(), cash=700_000, realized=0)
+    assert [(p["ticker"], p["qty"]) for p in plans] == [("A", 40), ("B", 13)]          # 둘째는 남은 18만으로 13주
+
+
 def test_loss_limit_blocks_new_buys():
     plans, notes = c.plan_buys([_sig("A", 10_000, 9e9)], CFG, {}, set(), 1_000_000, realized=-50_000)
     assert plans == [] and "신규 매수 중단" in notes[0]
