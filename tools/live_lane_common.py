@@ -135,6 +135,34 @@ def place_safely(kis: Any, ticker: str, qty: int, price: float, side: str, token
         return {"success": None, "order_no": "", "msg": f"unknown:{type(exc).__name__}:{str(exc)[:160]}"}
 
 
+def place_buy_with_recheck(kis: Any, token: Any, ticker: str, qty: int, *, session: str, waits: tuple = (5, 10),
+                           sleep=None, window_ok=None) -> dict:
+    """KR 시장가 매수 + 접수 불명이면 브로커 당일 주문조회로 확인한 뒤 1회만 다시 낸다(11-24).
+
+    11-24 실측: canary 234340 장전 매수가 KIS 응답 깨짐(JSONDecodeError)으로 unknown이 됐고 재시도가 없어 그날 신호를 놓쳤다
+    (브로커에 주문 없음). kis_api._place_order_kr이 HTTP 500에 쓰는 절차와 같다 — 조회에 있으면 복구, 조회가 성공했는데
+    두 번 다 없으면 재제출, 조회 자체가 실패하면 unknown 그대로(이중 매수 방지 — 재제출 안 함)."""
+    import time as _time
+    res = place_safely(kis, ticker, qty, 0, "buy", token, market="KR")
+    if order_state(res) != "unknown":
+        return res
+    first = str(res.get("msg") or "")
+    for w in waits:
+        (sleep or _time.sleep)(w)
+        try:
+            truth = kis.find_kr_order_truth_by_session(token, ticker=ticker, side="buy", session=session.replace("-", ""),
+                                                       qty=int(qty))
+        except Exception as exc:  # noqa: BLE001
+            return {**res, "msg": f"{first}; recheck_failed:{type(exc).__name__}"}
+        if truth and truth.get("order_no"):
+            return {"success": True, "order_no": str(truth["order_no"]), "msg": f"recovered_after_unknown; {first}"[:240]}
+    ok, why = (window_ok or (lambda: kr_order_window("open_auction")))()
+    if not ok:
+        return {**res, "msg": f"{first}; retry_skipped:{why}"}
+    res2 = place_safely(kis, ticker, qty, 0, "buy", token, market="KR")
+    return {**res2, "msg": f"{res2.get('msg') or ''} (retry_after_unknown: {first})"[:240], "retried": True}
+
+
 def reserve_safely(kis: Any, ticker: str, qty: int, price: float, side: str, token: Any) -> dict:
     """예약주문 접수 — place_safely와 같은 계약(예외 → success None)."""
     try:
@@ -257,7 +285,7 @@ def find_resv_row(kis: Any, token: Any, resv: dict) -> dict | None:
     # 거부(0패딩 9·10·11자리 전부)해 첫 실전(229200 63981)에서 09:10·17:59 조회가 RuntimeError로 끝나 체결을 못 읽었다.
     # 종목·방향·날짜로 조회한 뒤 예약번호는 아래서 로컬 매칭한다.
     rows = kis.inquire_reserved_orders_kr(token, min(placed, target), max(placed, target), ticker=resv.get("ticker", ""),
-                                          side="sell")
+                                          side=str(resv.get("side") or "sell"))   # 11-24: 예약 매수(kind=resv_buy)도 같은 조회
     seq = str(resv.get("rsvn_seq") or "").strip().lstrip("0")
     if seq:
         cand = [r for r in rows if str(r.get("rsvn_ord_seq") or "").strip().lstrip("0") == seq]
@@ -344,6 +372,30 @@ def cancel_orphan_resv(kis: Any, token: Any, rows: list[dict], today: str, open_
         out.append(resv_resolved_row(r, status, detail))
         notes.append(f"{tk} 잔여 예약 seq={r.get('rsvn_seq') or '-'} {tgt} → {status} {detail}")
     return out, notes
+
+
+# ────────────────────────────────────────────── 예약 매수 (kind=resv_buy, 11-24)
+# 매도 예약(resv_order)과 행 종류를 일부러 가른다 — 매도용 헬퍼(live_resv_rows·resv_rows_to_absorb·orphan_resv_candidates)는
+# 전부 '매도'를 전제로 해서, 같은 kind를 쓰면 전송된 매수를 매도 주문으로 흡수하거나 아직 보유 전인 매수 예약을 고아로 취소한다.
+def live_resv_buys(rows: list[dict], upto_session: str | None = None) -> list[dict]:
+    """살아 있는 예약 매수 — 접수 ok·unknown 중 종결(resv_buy_resolved)도, 전송 확인(order 행 resv_at)도 안 된 것."""
+    closed = {r.get("ref_at") for r in rows if r.get("kind") == "resv_buy_resolved"}
+    closed |= {r.get("resv_at") for r in rows if r.get("kind") == "order" and r.get("resv_at")}
+    return [r for r in rows if r.get("kind") == "resv_buy" and r.get("state") in ("ok", "unknown") and r.get("at") not in closed
+            and (upto_session is None or str(r.get("target_session") or "") <= upto_session)]
+
+
+def resv_buy_action(status: str, target_session: str, now: datetime | None = None, *, morning: bool) -> str:
+    """예약 매수 처리결과 → 행동. transmitted → order(주문 행 기록) / rejected·cancelled → 장전이면 fallback(일반 매수), 아니면 close
+    / pending·missing → 장전이면 wait(이중 매수 방지 — 일반 매수 안 냄), 전송일 16:00 뒤(또는 지난 날)면 close."""
+    now = _now_kst(now)
+    if status == "transmitted":
+        return "order"
+    if status in ("rejected", "cancelled"):
+        return "fallback" if morning else "close"
+    if target_session < now.date().isoformat() or (target_session == now.date().isoformat() and now.time() >= time(16, 0)):
+        return "close"
+    return "wait"
 
 
 # ────────────────────────────────────────────── unknown 주문 되짚기

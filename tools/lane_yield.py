@@ -43,9 +43,36 @@ def _in_window(d: str | None, today: date, days: int = WINDOW_DAYS) -> bool:
     return (today - timedelta(days=days)).isoformat() <= str(d)[:10] < today.isoformat()
 
 
+def _unaccepted_checks(lane: str, live: list[dict], today: date) -> list[dict]:
+    """접수 불명(unknown)·거부된 매수 주문 — 11-24 추가. 그전에는 order 행만 있으면 '기록 있음'으로 지나가고
+    체결 대사는 접수 성공 주문만 봐서, 응답이 깨진 매수(11-24 canary 234340)가 어느 점검에도 안 걸렸다.
+    같은 세션·종목에 접수된 매수(재시도·예약 전송·브로커 복구)가 있으면 누수가 아니다."""
+    ok = {(r.get("session"), r.get("ticker")) for r in live
+          if r.get("kind") == "order" and r.get("side") == "buy" and r.get("success") and r.get("order_no")}
+    ok |= {(r.get("round"), r.get("ticker")) for r in live          # L7: 회차 안에서 다른 날 다시 산 것(11-19 수능일 거부 → 11-20 지연 진입)
+           if r.get("kind") == "order" and r.get("side") == "buy" and r.get("success") and r.get("order_no") and r.get("round")}
+    gone = {r.get("ref_at") for r in live if r.get("kind") == "order_resolved"}
+    out, seen = [], set()
+    for o in live:
+        key = (o.get("session"), o.get("ticker"))
+        if (o.get("kind") != "order" or o.get("side") != "buy" or o.get("success") or o.get("order_no")
+                or not _in_window(o.get("session"), today) or key in ok or key in seen
+                or (o.get("round") and (o.get("round"), o.get("ticker")) in ok)):
+            continue
+        seen.add(key)
+        if o.get("success") is None:
+            state = "미접수 확정" if o.get("at") in gone else "브로커 확인 필요"
+            out.append({"lane": lane, "kind": "unknown_order", "session": o["session"], "ticker": o.get("ticker"),
+                        "detail": f"매수 접수 불명({state}) — {str(o.get('msg') or '')[:60]}"})
+        else:
+            out.append({"lane": lane, "kind": "rejected", "session": o["session"], "ticker": o.get("ticker"),
+                        "detail": f"매수 거부 — {str(o.get('msg') or '')[:60]}"})
+    return out
+
+
 def _fill_checks(lane: str, live: list[dict], today: date) -> list[dict]:
     fills = {r.get("order_no"): r for r in live if r.get("kind") == "fill"}
-    out = []
+    out = _unaccepted_checks(lane, live, today)
     for o in live:
         if o.get("kind") != "order" or o.get("side") != "buy" or not o.get("success") or not _in_window(o.get("session"), today):
             continue
@@ -138,5 +165,50 @@ def lines(leaks: list[dict]) -> list[str]:
         [f"  {x['lane']} {x['session']} {x['ticker']}: {x['detail']}" for x in leaks[:12]]
 
 
+def kr_today_leaks(today_kst: date | None = None, sh: Path = SH) -> list[dict]:
+    """오늘 KR 세션(canary·L7)의 누수만 — 장 마감 대사(16:10) 뒤 당일 저녁 알림용(11-24).
+    아침 08:00 요약은 오늘 몫을 빼므로(진행 중), 오늘 놓친 매수는 다음 날 아침에야 보였다."""
+    from datetime import datetime, timezone
+    today_kst = today_kst or (datetime.now(timezone.utc) + timedelta(hours=9)).date()
+    edge = today_kst + timedelta(days=1)                    # 창을 하루 밀어 오늘 세션을 포함시킨다
+    out = canary_leaks(_read(sh / "kr_buyback_shadow.jsonl"), _read(sh / "kr_buyback_canary_live.jsonl"), edge)
+    try:
+        import sys
+        sys.path.insert(0, str(ROOT / "tools"))
+        import kr_index_inclusion_live as L
+        out += l7_leaks(L.load_rounds(), L.entry_session, _read(sh / "kr_index_inclusion_live.jsonl"), edge)
+    except Exception as exc:  # noqa: BLE001
+        out.append({"lane": "L7", "kind": "check_failed", "session": today_kst.isoformat(), "ticker": "",
+                    "detail": f"점검 실패 {type(exc).__name__}"})
+    return [x for x in out if x.get("session") == today_kst.isoformat()]
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--kr-today", action="store_true", help="오늘 KR 세션 누수만(장 마감 대사 뒤 실행)")
+    ap.add_argument("--notify", action="store_true", help="누수가 있으면 텔레그램 전송")
+    a = ap.parse_args(argv)
+    if not a.kr_today:
+        print("\n".join(lines(all_leaks())))
+        return 0
+    leaks = kr_today_leaks()
+    if not leaks:
+        print("오늘 KR 실행 누수 없음")
+        return 0
+    text = "\n".join([f"⚠️ 오늘 KR 신호 중 못 산 것 {len(leaks)}건"]
+                     + [f"  {x['lane']} {x['ticker']}: {x['detail']}" for x in leaks[:12]]
+                     + ["조치: 접수 불명·거부는 브로커 보유·주문 내역 확인"])
+    print(text)
+    if a.notify:
+        import sys
+        sys.path.insert(0, str(ROOT))
+        import telegram_reporter
+        ok = telegram_reporter.send(text, parse_mode="", critical=True)
+        print("텔레그램 전송", "성공" if ok else "실패")
+        return 0 if ok else 1
+    return 0
+
+
 if __name__ == "__main__":
-    print("\n".join(lines(all_leaks())))
+    raise SystemExit(main())

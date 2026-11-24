@@ -14,8 +14,13 @@
   4. 이미 계좌에 있는 종목(코어 ETF 등)은 사지 않는다. 원화 주문가능현금이 모자라면 건너뛴다.
 
 명령 (운영 파이썬 — kis_api 필요)
-  buy        장전(KST 08:40, 자사주 KR 스캔 08:30 뒤). 오늘 진입일인 채택 행 중 dvol 큰 순으로 시장가 매수
-             → 08:30~09:00 장전 동시호가에 접수돼 09:00 시가에 체결된다.
+  reserve_buy  전날 저녁(KST 18:45, 자사주 KR 스캔 18:30 뒤). 다음 영업일이 진입일인 채택 행을 KIS 예약주문으로 시가 시장가 매수
+             예약(2026-11-24) — 아침에 PC가 꺼져 있거나 KIS 응답이 깨져도 산다. 원장 행 kind=resv_buy + OPEN 포지션(봇 격리 보호).
+             예약 창(15:40~23:40·00:10~07:30) 밖이면 아무것도 안 하고 아침 buy에 맡긴다.
+  buy        장전(KST 08:40·08:50 두 번 — 종목 단위 멱등, 자사주 KR 스캔 08:30 뒤). ① 오늘 전송될 예약 매수의 처리결과부터: 전송됨 → 주문 행만 기록 /
+             거부·취소 → 일반 매수로 대체 / 미처리·조회 실패 → 일반 매수 안 냄(이중 매수 방지).
+             ② 예약에 안 걸린 오늘 진입 채택 행(아침 스캔에서 처음 잡힌 것 등)을 dvol 큰 순으로 시장가 매수
+             → 08:30~09:00 장전 동시호가에 접수돼 09:00 시가에 체결된다. 접수 불명이면 브로커 조회 후 1회 재시도.
   sell       장전(KST 08:41·09:10). 진입 후 5번째 세션이 된 보유를 시장가 매도(같은 방식으로 시가 체결).
              예약매도가 있으면 처리결과부터: 전송됨 → 일반 매도 안 냄 / 거부·취소 → 일반 매도 / 미처리(09:05 전) → 09:10 재확인
              / 조회 실패 → 매도 안 냄(rc 3).
@@ -40,8 +45,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 from live_lane_common import (KST as _KST, absorb_transmitted_resv_rows, active_resv, cancel_orphan_resv,  # noqa: E402
-                              check_resv, kr_order_window, kr_resv_window, live_sell_order_exists, orphan_resv_candidates,
-                              order_state, place_safely, reserve_exit_rows, resolve_unknown_order_rows,
+                              check_resv, classify_resv_row, find_resv_row, kr_order_window, kr_resv_window,
+                              live_resv_buys, live_sell_order_exists, orphan_resv_candidates,
+                              order_state, place_buy_with_recheck, place_safely, reserve_exit_rows, reserve_safely,
+                              resolve_unknown_order_rows, resv_buy_action,
                               resv_exit_decision, resv_rows_to_absorb, resv_target_session, safe_cash_krw,
                               unresolved_unknown_orders)
 
@@ -208,28 +215,152 @@ def skip_rows(notes: list[str], sig_tickers: set[str], session: str) -> list[dic
 
 
 # ------------------------------------------------------------------ buy
-def cmd_buy(dry: bool) -> int:
+def _buy_gates(dry: bool) -> tuple[int | None, dict]:
+    """매수·예약 매수 공통 게이트. (종료 코드 또는 None, cfg)."""
     enabled, cfg = _env_gate()
     if not dry and not enabled:
-        print(f"[canary] 꺼짐 — flag={cfg['enabled_flag']!r} 두소스불일치={cfg['mismatch']}"); return 0
+        print(f"[canary] 꺼짐 — flag={cfg['enabled_flag']!r} 두소스불일치={cfg['mismatch']}"); return 0, cfg
     if not _isolation_gate():
-        print("[canary] 봇 격리 계약(kr_buyback_canary) 없음 — 주문 거부(fail-closed)"); return 2
+        print("[canary] 봇 격리 계약(kr_buyback_canary) 없음 — 주문 거부(fail-closed)"); return 2, cfg
     bot_ok, bot_msg = _bot_has_isolation()
     if not dry and not bot_ok:
-        print(f"[canary] {bot_msg} — 주문 거부(fail-closed)"); return 2
+        print(f"[canary] {bot_msg} — 주문 거부(fail-closed)"); return 2, cfg
+    return None, cfg
+
+
+def handled_tickers(rows: list[dict], session: str) -> set[str]:
+    """그 세션에 이미 처리한 종목 — 매수 주문 행·종목 건너뜀 행·살아 있거나 접수된 예약 매수. 재실행·아침 실행이 같은 종목을 또 내지 않게."""
+    out = set()
+    for r in rows:
+        k = r.get("kind")
+        if ((k == "order" and r.get("side") == "buy" and r.get("session") == session)
+                or (k == "skip" and r.get("session") == session and r.get("ticker"))
+                or (k == "resv_buy" and r.get("target_session") == session and r.get("state") in ("ok", "unknown"))):
+            out.add(str(r.get("ticker")))
+    return out
+
+
+def _settle_resv_buys(rows: list[dict], kis, token, *, morning: bool) -> tuple[list[dict], list[str]]:
+    """예약 매수 처리결과 반영(11-24). 전송됨 → 주문 행(체결은 reconcile fill 루프) / 거부·취소 → 장전이면 일반 매수로 대체,
+    아니면 포지션 닫음 / 미처리·없음 → 전송일 16:00 전엔 그대로 두고(일반 매수 안 냄), 그 뒤엔 닫는다. 조회 실패는 건너뜀."""
+    out, notes = [], []
+    pos = _positions(rows)
+    for r in live_resv_buys(rows, _today_kst().isoformat()):
+        tk, tgt, seq = r["ticker"], str(r.get("target_session") or ""), r.get("rsvn_seq") or "-"
+        try:
+            brow = find_resv_row(kis, token, r)
+        except Exception as exc:  # noqa: BLE001
+            notes.append(f"⚠️ {tk} 예약 매수 seq={seq} 처리결과 조회 실패({type(exc).__name__}) — 예약이 살아 있을 수 있어 일반 매수 안 냄")
+            continue
+        status, detail = classify_resv_row(brow)
+        act = resv_buy_action(status, tgt, morning=morning)
+        if act == "close" and status in ("rejected", "cancelled") and kr_order_window("open_auction")[0]:
+            act = "wait"                               # 장전 창 안의 대체 매수는 buy 작업만 낸다(정산이 같이 내면 이중 매수)
+        if act == "close" and status in ("pending", "missing"):
+            # 닫기 전에 그 세션의 실제 매수 주문을 한 번 더 찾는다 — 예약 조회가 어긋났는데 브로커는 체결한 경우
+            # 포지션을 닫으면 봇 격리가 풀린다(예약번호 없는 unknown 예약은 종목·수량·날짜로만 매칭된다).
+            try:
+                truth = kis.find_kr_order_truth_by_session(token, ticker=tk, side="buy", session=tgt.replace("-", ""),
+                                                           qty=int(r.get("qty") or 0))
+            except Exception as exc:  # noqa: BLE001
+                notes.append(f"⚠️ {tk} 예약 매수 seq={seq} {status} — 당일 주문 조회 실패({type(exc).__name__}), 판정 보류")
+                continue
+            if truth and truth.get("order_no"):
+                status, detail, act = "transmitted", str(truth["order_no"]), "order"
+        notes.append(f"{tk} 예약 매수 seq={seq} {tgt} 처리결과 {status} {detail} → {act}")
+        if act == "wait":
+            continue
+        if act == "order":
+            out.append({"kind": "order", "session": tgt, "ticker": tk, "side": "buy", "qty": int(r.get("qty") or 0),
+                        "order_no": detail, "success": True, "state": "ok", "msg": "resv_transmitted", "via": "resv",
+                        "rsvn_seq": r.get("rsvn_seq"), "resv_at": r.get("at"), "at": _now_iso()})
+            continue
+        if status == "pending" and brow:               # 전송일이 지나도록 미처리 — 뒤늦게 나가지 않게 취소부터
+            try:
+                res = kis.cancel_reserved_order_kr(token, str(brow.get("rsvn_ord_seq") or r.get("rsvn_seq") or ""),
+                                                   str(brow.get("rsvn_ord_orgno") or ""), str(brow.get("rsvn_ord_ord_dt") or ""))
+                if not (res or {}).get("success"):
+                    notes.append(f"⚠️ {tk} 미처리 예약 매수 seq={seq} 취소 실패: {(res or {}).get('msg')}"); continue
+            except Exception as exc:  # noqa: BLE001
+                notes.append(f"⚠️ {tk} 미처리 예약 매수 seq={seq} 취소 실패({type(exc).__name__})"); continue
+        out.append({"kind": "resv_buy_resolved", "ref_at": r.get("at"), "ticker": tk, "rsvn_seq": r.get("rsvn_seq"),
+                    "target_session": tgt, "result": status, "detail": str(detail)[:120], "at": _now_iso()})
+        p = pos.get(tk) or {}
+        live_pos = p.get("status") == "OPEN" and not p.get("filled_qty")
+        if act == "fallback" and kr_order_window("open_auction")[0]:
+            res = place_buy_with_recheck(kis, token, tk, int(r["qty"]), session=tgt)
+            state = order_state(res)
+            notes.append(f"{tk} 예약 매수 미전송 — 일반 시장가 매수로 대체: {state} {res.get('msg', '')}")
+            out.append({"kind": "order", "session": tgt, "ticker": tk, "side": "buy", "qty": int(r["qty"]),
+                        "order_no": res.get("order_no", ""), "success": res.get("success"), "state": state,
+                        "msg": res.get("msg", ""), "at": _now_iso()})
+            if live_pos:
+                out.append({**p, "order_state": state, "at": _now_iso()} if state != "rejected" else
+                           {**p, "status": "CLOSED", "close_reason": "rejected", "pnl_krw": 0, "at": _now_iso()})
+            continue
+        out.append({"kind": "order", "session": tgt, "ticker": tk, "side": "buy", "qty": int(r.get("qty") or 0), "order_no": "",
+                    "success": False, "state": "rejected", "msg": f"resv_{status}: {detail}"[:200], "via": "resv", "at": _now_iso()})
+        if live_pos:
+            out.append({**p, "status": "CLOSED", "close_reason": f"resv_{status}", "pnl_krw": 0, "at": _now_iso()})
+    return out, notes
+
+
+def close_unsubmitted_rows(rows: list[dict]) -> list[dict]:
+    """미접수 확정(order_resolved not_found)된 unknown 매수의 포지션을 닫는다(11-24). 그전에는 order_resolved만 남고 포지션은
+    체결 수량 없이 OPEN으로 남아 슬롯 하나를 영구히 차지했다(reconcile은 주문번호 있는 주문만 닫는다)."""
+    pos = _positions(rows)
+    ok = {(r.get("session"), r.get("ticker")) for r in rows
+          if r.get("kind") == "order" and r.get("side") == "buy" and r.get("success") and r.get("order_no")}
+    out = []
+    for r in rows:
+        if r.get("kind") != "order_resolved" or r.get("side") != "buy" or r.get("result") != "not_found":
+            continue
+        p = pos.get(r.get("ticker"))
+        if (p and p.get("status") == "OPEN" and not p.get("filled_qty") and p.get("entry_session") == r.get("session")
+                and (r.get("session"), r.get("ticker")) not in ok):
+            pos[r["ticker"]] = {**p, "status": "CLOSED", "close_reason": "not_submitted", "pnl_krw": 0, "at": _now_iso()}
+            out.append(pos[r["ticker"]])
+    return out
+
+
+def _order_and_position_rows(p: dict, session: str, res: dict) -> list[dict]:
+    state = order_state(res)
+    return ([{"kind": "order", "session": session, "ticker": p["ticker"], "side": "buy", "qty": p["qty"],
+              "order_no": res.get("order_no", ""), "success": res.get("success"), "state": state,
+              "msg": res.get("msg", ""), "at": _now_iso()}]
+            + ([{"kind": "position", "ticker": p["ticker"], "name": p["name"], "status": "OPEN",
+                 "entry_session": session, "qty": p["qty"], "cost_krw": p["cost_krw"], "rule": p["rule"],
+                 "rcept_no": p["rcept_no"], "source": SOURCE, "order_state": state, "at": _now_iso()}]
+               if state != "rejected" else []))        # unknown도 OPEN으로 남겨 봇 청산을 막는다(리뷰 H3)
+
+
+def cmd_buy(dry: bool) -> int:
+    rc, cfg = _buy_gates(dry)
+    if rc is not None:
+        return rc
     today = _today_kst()
     rows = _read(LEDGER)
-    if any(r.get("kind") == "order" and r.get("side") == "buy" and r.get("session") == today.isoformat() for r in rows):
-        print("[canary] 오늘 매수 주문 이미 있음 — 멱등 종료"); return 0
-    sigs = signals_for(today, _read(SHADOW))
-    if not sigs:
-        print(f"[canary] 오늘({today}) 진입 채택 신호 없음"); return 0
-    open_pos = {t: p for t, p in _positions(rows).items() if p.get("status") == "OPEN"}
     kis = token = None
+    if not dry and live_resv_buys(rows, today.isoformat()):   # 11-24: 저녁에 건 예약 매수 처리결과부터
+        kis, token = _kis()
+        rec, notes = _settle_resv_buys(rows, kis, token, morning=True)
+        for n in notes:
+            print(f"[canary] {n}")
+        if rec:
+            _append(rec); rows = _read(LEDGER)
+    all_sigs = signals_for(today, _read(SHADOW))
+    if not all_sigs:
+        print(f"[canary] 오늘({today}) 진입 채택 신호 없음"); return 0
+    done = handled_tickers(rows, today.isoformat())
+    sigs = [s for s in all_sigs if str(s["stock_code"]).strip() not in done]
+    if not sigs:
+        print(f"[canary] 오늘 신호 {len(all_sigs)}건 모두 이미 처리(주문·예약·건너뜀) — 멱등 종료"); return 0
+    open_pos = {t: p for t, p in _positions(rows).items() if p.get("status") == "OPEN"}
     if dry:
         held, cash = set(), 10 ** 9
     else:
-        kis, token = _kis()
+        if kis is None:
+            kis, token = _kis()
         bal = kis.get_balance(token, market="KR", force_refresh=True)
         held = {str(s.get("ticker") or "").strip() for s in bal.get("stocks", [])}
         cash = safe_cash_krw(bal)                      # 미결제 매수 반영(리뷰 H2)
@@ -248,17 +379,59 @@ def cmd_buy(dry: bool) -> int:
               f"(전일종가 {p['close_D']:,.0f}, 약 {p['cost_krw']:,}원, {p['rule']}, 비율 {float(p['ratio'] or 0) * 100:.2f}%)")
         if dry:
             continue
-        res = place_safely(kis, p["ticker"], p["qty"], 0, "buy", token, market="KR")
-        state = order_state(res)
-        _append([{"kind": "order", "session": today.isoformat(), "ticker": p["ticker"], "side": "buy", "qty": p["qty"],
-                  "order_no": res.get("order_no", ""), "success": res.get("success"), "state": state,
-                  "msg": res.get("msg", ""), "at": _now_iso()}]
-                + ([{"kind": "position", "ticker": p["ticker"], "name": p["name"], "status": "OPEN",
-                     "entry_session": today.isoformat(), "qty": p["qty"], "cost_krw": p["cost_krw"], "rule": p["rule"],
-                     "rcept_no": p["rcept_no"], "source": SOURCE, "order_state": state, "at": _now_iso()}]
-                   if state != "rejected" else []))   # unknown도 OPEN으로 남겨 봇 청산을 막는다(리뷰 H3)
-        if state == "unknown":
+        res = place_buy_with_recheck(kis, token, p["ticker"], p["qty"], session=today.isoformat())   # 11-24: 접수 불명 → 조회 후 1회 재시도
+        _append(_order_and_position_rows(p, today.isoformat(), res))
+        if res.get("retried") or "recovered_after_unknown" in str(res.get("msg")):
+            print(f"  ↻ {p['ticker']} 첫 응답 불명 → {order_state(res)}: {res.get('msg')}")
+        if order_state(res) == "unknown":
             print(f"  ⚠️ {p['ticker']} 주문 접수 여부 불명 — 브로커 확인 필요: {res.get('msg')}")
+    return 0
+
+
+def cmd_reserve_buy(dry: bool) -> int:
+    """다음 영업일 진입 신호를 저녁에 예약 매수(11-24). 건너뜀은 원장에 안 남긴다 — 아침 buy가 다시 판단한다(현금·슬롯이 바뀔 수 있다)."""
+    rc, cfg = _buy_gates(dry)
+    if rc is not None:
+        return rc
+    now = datetime.now(_KST)
+    ok, why = kr_resv_window(now)
+    if not ok and not dry:
+        print(f"[canary] {why} — 예약 매수 안 냄(아침 buy가 처리)"); return 0
+    target = resv_target_session(now).isoformat()
+    rows = _read(LEDGER)
+    all_sigs = signals_for(date.fromisoformat(target), _read(SHADOW))
+    done = handled_tickers(rows, target)
+    sigs = [s for s in all_sigs if str(s["stock_code"]).strip() not in done]
+    if not sigs:
+        print(f"[canary] {target} 진입 신호 {len(all_sigs)}건 중 새로 예약할 것 없음"); return 0
+    open_pos = {t: p for t, p in _positions(rows).items() if p.get("status") == "OPEN"}
+    kis = token = None
+    if dry:
+        held, cash = set(), 10 ** 9
+    else:
+        kis, token = _kis()
+        bal = kis.get_balance(token, market="KR", force_refresh=True)
+        held = {str(s.get("ticker") or "").strip() for s in bal.get("stocks", [])}
+        cash = safe_cash_krw(bal)
+    plans, notes = plan_buys(sigs, cfg, open_pos, held, cash, _realized_pnl(rows))
+    for n in notes:
+        print("  예약 안 함(아침 재판단)", n)
+    for p in plans:
+        print(f"[canary] {'(dry) ' if dry else ''}{target} 시가 시장가 매수 예약 {p['ticker']} {p['name']} x{p['qty']} "
+              f"(종가 {p['close_D']:,.0f}, 약 {p['cost_krw']:,}원, {p['rule']})")
+        if dry:
+            continue
+        res = reserve_safely(kis, p["ticker"], p["qty"], 0, "buy", token)
+        state = order_state(res)
+        print(f"  예약 {state} seq={res.get('rsvn_seq') or '-'} {res.get('msg', '')}")
+        _append([{"kind": "resv_buy", "ticker": p["ticker"], "side": "buy", "qty": p["qty"],
+                  "rsvn_seq": str(res.get("rsvn_seq") or ""), "success": res.get("success"), "state": state,
+                  "msg": str(res.get("msg") or "")[:200], "placed_session": now.date().isoformat(),
+                  "target_session": target, "at": _now_iso()}]
+                + ([{"kind": "position", "ticker": p["ticker"], "name": p["name"], "status": "OPEN",
+                     "entry_session": target, "qty": p["qty"], "cost_krw": p["cost_krw"], "rule": p["rule"],
+                     "rcept_no": p["rcept_no"], "source": SOURCE, "order_state": f"resv_{state}", "at": _now_iso()}]
+                   if state != "rejected" else []))    # 접수된(또는 불명) 예약은 체결 전에 OPEN 포지션으로 봇 격리 보호
     return 0
 
 
@@ -420,6 +593,21 @@ def cmd_reconcile() -> int:
         if rec:
             _append(rec)
             rows = _read(LEDGER)
+    if live_resv_buys(rows, _today_kst().isoformat()):   # 11-24: 예약 매수 처리결과(아침 buy가 안 돈 날 포함)
+        if kis is None:
+            kis, token = _kis()
+        rec, notes = _settle_resv_buys(rows, kis, token, morning=False)   # 정산은 매수를 내지 않는다 — 대체 매수는 buy 작업(08:40·08:50)만
+        for n in notes:
+            print(f"[canary] {n}")
+        if rec:
+            _append(rec)
+            rows = _read(LEDGER)
+    rec = close_unsubmitted_rows(rows)                   # 11-24: 미접수 확정 매수의 빈 포지션을 닫아 슬롯을 돌려준다
+    if rec:
+        for p in rec:
+            print(f"[canary] {p['ticker']} 매수 미접수 확정 — 포지션 닫음(슬롯 반환)")
+        _append(rec)
+        rows = _read(LEDGER)
     if resv_rows_to_absorb(rows, _today_kst().isoformat()):   # A1: 매도 작업이 안 돈 날의 예약매도 전송분을 흡수
         if kis is None:
             kis, token = _kis()
@@ -494,13 +682,13 @@ def cmd_status() -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["buy", "sell", "reconcile", "reserve_sell", "status"])
+    ap.add_argument("cmd", choices=["buy", "reserve_buy", "sell", "reconcile", "reserve_sell", "status"])
     ap.add_argument("--dry", action="store_true")
     a = ap.parse_args()
     if a.cmd != "status" and not a.dry:                # 10-30: 아침 DNS 일시 장애로 작업이 죽던 것 — 이름 해석될 때까지 최대 2분 대기
         from net_ready import wait_dns
         wait_dns(["openapi.koreainvestment.com"], tag="canary")
-    return {"buy": lambda: cmd_buy(a.dry), "sell": lambda: cmd_sell(a.dry),
+    return {"buy": lambda: cmd_buy(a.dry), "reserve_buy": lambda: cmd_reserve_buy(a.dry), "sell": lambda: cmd_sell(a.dry),
             "reconcile": cmd_reconcile, "reserve_sell": lambda: cmd_reserve_sell(a.dry), "status": cmd_status}[a.cmd]()
 
 

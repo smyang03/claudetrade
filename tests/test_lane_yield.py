@@ -113,3 +113,35 @@ def test_l7_buy_logs_budget_and_cash_skips(tmp_path, monkeypatch):
     skips = {(r.get("ticker"), r["reason"]) for r in rows if r["kind"] == "skip"}
     assert ("000003", "budget") in skips and ("000001", "cash_short") in skips
     assert [r["ticker"] for r in rows if r["kind"] == "order"] == ["000002"]
+
+
+def test_unknown_and_rejected_buys_are_leaks_unless_accepted_later():
+    """11-24 canary 234340: 응답이 깨진 매수가 order 행만 남기고 어느 점검에도 안 걸렸다."""
+    live = [{"kind": "order", "session": "2026-11-13", "ticker": "UNK", "side": "buy", "success": None, "order_no": "",
+             "msg": "unknown:JSONDecodeError:x", "at": "t1"},
+            {"kind": "order_resolved", "ref_at": "t1", "ticker": "UNK", "side": "buy", "result": "not_found"},
+            {"kind": "order", "session": "2026-11-13", "ticker": "UNK2", "side": "buy", "success": None, "order_no": "", "at": "t2"},
+            {"kind": "order", "session": "2026-11-14", "ticker": "REJ", "side": "buy", "success": False, "order_no": "", "msg": "증거금 부족"},
+            {"kind": "order", "session": "2026-11-14", "ticker": "RETRY", "side": "buy", "success": None, "order_no": "", "at": "t3"},
+            {"kind": "order", "session": "2026-11-14", "ticker": "RETRY", "side": "buy", "success": True, "order_no": "9"},
+            {"kind": "fill", "order_no": "9", "filled_qty": 3},
+            {"kind": "order", "session": "2026-11-13", "round": "R", "ticker": "L7A", "side": "buy", "success": False, "order_no": ""},
+            {"kind": "order", "session": "2026-11-14", "round": "R", "ticker": "L7A", "side": "buy", "success": True, "order_no": "10"},
+            {"kind": "fill", "order_no": "10", "filled_qty": 1},
+            {"kind": "order", "session": "2026-11-17", "ticker": "TODAY", "side": "buy", "success": None, "order_no": "", "at": "t4"},
+            {"kind": "order", "session": "2026-11-14", "ticker": "SELL", "side": "sell", "success": None, "order_no": "", "at": "t5"}]
+    got = {(x["kind"], x["ticker"]): x["detail"] for x in Y._fill_checks("canary", live, TODAY)}
+    assert set(got) == {("unknown_order", "UNK"), ("unknown_order", "UNK2"), ("rejected", "REJ")}
+    assert "미접수 확정" in got[("unknown_order", "UNK")] and "브로커 확인 필요" in got[("unknown_order", "UNK2")]
+    assert "증거금 부족" in got[("rejected", "REJ")]
+
+
+def test_kr_today_leaks_includes_todays_session_only(tmp_path):
+    shadow = [{"key": "a", "qualifies": True, "rule": "Y1", "stock_code": "111111", "entry_date": "2026-11-17", "corp_name": "오늘"},
+              {"key": "b", "qualifies": True, "rule": "Y1", "stock_code": "222222", "entry_date": "2026-11-14"},
+              {"key": "c", "qualifies": True, "rule": "Y1", "stock_code": "333333", "entry_date": "2026-11-17"}]
+    live = [{"kind": "order", "session": "2026-11-17", "ticker": "333333", "side": "buy", "success": None, "order_no": "", "at": "t"}]
+    (tmp_path / "kr_buyback_shadow.jsonl").write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in shadow), encoding="utf-8")
+    (tmp_path / "kr_buyback_canary_live.jsonl").write_text("\n".join(json.dumps(r) for r in live), encoding="utf-8")
+    got = {(x["lane"], x["kind"], x["ticker"]) for x in Y.kr_today_leaks(TODAY, sh=tmp_path) if x["lane"] == "canary"}
+    assert got == {("canary", "no_record", "111111"), ("canary", "unknown_order", "333333")}
