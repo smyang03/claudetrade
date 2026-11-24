@@ -186,6 +186,16 @@ def test_reserve_buy_outside_window_does_nothing(tmp_path, monkeypatch):
     assert c.cmd_reserve_buy(False) == 0 and kis.reserved == [] and _rows(led) == []
 
 
+def test_handled_tickers_ignores_reservation_voided_as_not_submitted():
+    # 11-24 HPSP: hashkey 단계 실패로 미전송된 예약(unknown)이 처리분으로 남아 재예약·아침 매수를 막았다
+    rows = [{"kind": "resv_buy", "ticker": "403870", "state": "unknown", "target_session": "2026-11-25", "at": "u1"}]
+    assert c.handled_tickers(rows, "2026-11-25") == {"403870"}
+    void = rows + [{"kind": "resv_buy_resolved", "ref_at": "u1", "ticker": "403870", "result": "not_submitted"}]
+    assert c.handled_tickers(void, "2026-11-25") == set()
+    other = rows + [{"kind": "resv_buy_resolved", "ref_at": "u1", "ticker": "403870", "result": "missing"}]
+    assert c.handled_tickers(other, "2026-11-25") == {"403870"}       # 다른 종결 사유는 그대로 처리분
+
+
 def _resv_ledger(state="ok"):
     return [{"kind": "resv_buy", "ticker": "234340", "side": "buy", "qty": 23, "rsvn_seq": "777", "success": True, "state": state,
              "placed_session": "2026-11-24", "target_session": "2026-11-25", "at": "r1"},
