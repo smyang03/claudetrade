@@ -134,6 +134,9 @@ def test_resv_buy_action_table():
     assert L.resv_buy_action("missing", t, am, morning=True) == "wait"
     assert L.resv_buy_action("pending", t, pm, morning=False) == "close"
     assert L.resv_buy_action("missing", "2026-11-24", am, morning=True) == "close"
+    # 지난 세션의 거부·취소는 다음 날 아침에 대체 매수하지 않는다(하루 늦은 진입 금지)
+    assert L.resv_buy_action("rejected", "2026-11-24", am, morning=True) == "close"
+    assert L.resv_buy_action("cancelled", "2026-11-24", am, morning=True) == "close"
 
 
 def test_resv_buy_rows_are_invisible_to_sell_reservation_helpers():
@@ -206,7 +209,10 @@ def test_morning_buy_records_transmitted_reservation_and_buys_only_the_new_signa
 
 def test_morning_buy_falls_back_when_reservation_rejected(tmp_path, monkeypatch):
     kis = FakeKis(place=[OK], resv_rows=[{"pdno": "234340", "rsvn_ord_seq": "777", "rjct_rson2": "증거금 부족"}])
-    led = _setup(tmp_path, monkeypatch, _resv_ledger(), [_sig("234340", 17000, 9e8, "2026-11-25")], kis, date(2026, 11, 25))
+    today = c.datetime.now(c.KST).date()          # 대체 매수는 진입일 당일에만 — resv_buy_action은 실제 시계를 본다
+    ledger = _resv_ledger()
+    ledger[0]["target_session"] = ledger[1]["entry_session"] = today.isoformat()
+    led = _setup(tmp_path, monkeypatch, ledger, [_sig("234340", 17000, 9e8, today.isoformat())], kis, today)
     assert c.cmd_buy(False) == 0
     new = _rows(led)[2:]
     assert kis.placed == [("234340", 23, "buy")]

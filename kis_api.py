@@ -954,6 +954,19 @@ def get_hashkey(body, token, market: str = "KR"):
     return resp.json()["HASH"]
 
 
+def _attach_hashkey(headers: dict, body, token, market: str = "KR") -> dict:
+    """주문 헤더에 hashkey를 붙이되, 발급이 실패하면 hashkey 없이 보낸다(2026-11-24).
+    KIS 공식 예제(kis_auth.py)는 hashkey를 "필수 사항아님, 생략가능"으로 둔다. 11-24 /uapi/hashkey가 HTTP 500·빈 본문을
+    돌려줘 주문이 전송 전에 죽었다(캐너리 매수 미접수·예약 매수 실패). hashkey 단계 실패는 주문 미전송이 확실하므로
+    주문 자체를 막을 이유가 없다."""
+    try:
+        headers["hashkey"] = get_hashkey(body, token, market=market)
+    except Exception as exc:  # noqa: BLE001
+        headers.pop("hashkey", None)
+        log.warning(f"[KIS hashkey] 발급 실패 — hashkey 없이 주문 전송({market}): {type(exc).__name__}: {str(exc)[:160]}")
+    return headers
+
+
 def _get_price_kr(ticker, token, *, allow_fallback: bool = True):
     cache_key = ("KR", ticker)
 
@@ -3654,7 +3667,7 @@ def _submit_order_kr_once(ticker, qty, price, side, token) -> dict:
     body, qty_i, price_i = _build_order_body_kr(ticker, qty, price, side)
     headers = _headers(token, tr_map[(side, IS_PAPER)])
     headers["custtype"] = "P"   # 개인
-    headers["hashkey"] = get_hashkey(body, token)
+    _attach_hashkey(headers, body, token)
     resp = _kis_post(
         f"{BASE_URL}/uapi/domestic-stock/v1/trading/order-cash",
         headers=headers,
@@ -3781,7 +3794,7 @@ def place_reserved_order_kr(ticker, qty, price, side, token, end_date: str = "")
     }
     headers = _headers(token, RESV_TR["order"])
     headers["custtype"] = "P"
-    headers["hashkey"] = get_hashkey(body, token)
+    _attach_hashkey(headers, body, token)
     resp = _kis_post(f"{BASE_URL}/uapi/domestic-stock/v1/trading/order-resv", headers=headers, json=body, timeout=15)
     if int(getattr(resp, "status_code", 0) or 0) >= 400:
         _raise_order_http_error(f"KR 예약주문 [{side} {ticker}]", resp, body)
@@ -3869,7 +3882,7 @@ def cancel_reserved_order_kr(token, rsvn_seq: str, rsvn_orgno: str, rsvn_ord_dt:
             "RSVN_ORD_ORGNO": str(rsvn_orgno), "RSVN_ORD_ORD_DT": str(rsvn_ord_dt)}
     headers = _headers(token, RESV_TR["cancel"])
     headers["custtype"] = "P"
-    headers["hashkey"] = get_hashkey(body, token)
+    _attach_hashkey(headers, body, token)
     resp = _kis_post(f"{BASE_URL}/uapi/domestic-stock/v1/trading/order-resv-rvsecncl", headers=headers, json=body, timeout=15)
     if int(getattr(resp, "status_code", 0) or 0) >= 400:
         _raise_order_http_error(f"KR 예약주문 취소 [{rsvn_seq}]", resp, body)
@@ -3970,7 +3983,7 @@ def _submit_order_us_once(ticker, qty, price, side, token, ord_dvsn: str = "00")
     }
     headers = _headers(token, tr_map[(side, IS_PAPER_US)], market="US")
     headers["custtype"] = "P"
-    headers["hashkey"]  = get_hashkey(body, token, market="US")
+    _attach_hashkey(headers, body, token, market="US")
     resp = _kis_post(
         f"{profile.base_url}/uapi/overseas-stock/v1/trading/order",
         headers=headers,
@@ -4089,7 +4102,7 @@ def _cancel_order_kr(ticker, order_no, qty, token, price=0) -> dict:
     }
     headers = _headers(token, "VTTC0013U" if IS_PAPER else "TTTC0013U")
     headers["custtype"] = "P"
-    headers["hashkey"] = get_hashkey(body, token)
+    _attach_hashkey(headers, body, token)
     resp = _kis_post(
         f"{BASE_URL}/uapi/domestic-stock/v1/trading/order-rvsecncl",
         headers=headers,
@@ -4133,7 +4146,7 @@ def _cancel_order_us(ticker, order_no, qty, token, price=0) -> dict:
     }
     headers = _headers(token, "VTTT1004U" if IS_PAPER_US else "TTTT1004U", market="US")
     headers["custtype"] = "P"
-    headers["hashkey"] = get_hashkey(body, token, market="US")
+    _attach_hashkey(headers, body, token, market="US")
     resp = _kis_post(
         f"{profile.base_url}/uapi/overseas-stock/v1/trading/order-rvsecncl",
         headers=headers,

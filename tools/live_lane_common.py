@@ -392,7 +392,8 @@ def resv_buy_action(status: str, target_session: str, now: datetime | None = Non
     if status == "transmitted":
         return "order"
     if status in ("rejected", "cancelled"):
-        return "fallback" if morning else "close"
+        # 대체 매수는 진입일 당일 아침에만 — 지난 세션 신호를 하루 늦게 사지 않는다(PC가 진입일 내내 꺼져 있던 경우)
+        return "fallback" if (morning and target_session == now.date().isoformat()) else "close"
     if target_session < now.date().isoformat() or (target_session == now.date().isoformat() and now.time() >= time(16, 0)):
         return "close"
     return "wait"

@@ -143,6 +143,24 @@ class KisKrOrderSafetyTests(unittest.TestCase):
         self.assertEqual(captured["EXCG_ID_DVSN_CD"], "KRX")
         self.assertEqual(captured["CNDT_PRIC"], "")
 
+    def test_kr_order_is_sent_without_hashkey_when_hashkey_api_fails(self) -> None:
+        # 2026-11-24: /uapi/hashkey가 HTTP 500·빈 본문을 주면 주문이 전송 전에 죽었다 — hashkey는 선택 사항이라 없이 보낸다
+        seen: dict = {}
+
+        def fake_post(_url, *, headers, json, timeout):
+            seen["headers"] = dict(headers)
+            return _Resp(200, {"rt_cd": "0", "msg1": "OK", "output": {"ODNO": "12345"}})
+
+        with patch.object(kis_api, "ACCOUNT_NO", "12345678-01"), patch.object(
+            kis_api, "IS_PAPER", False
+        ), patch.object(kis_api, "get_hashkey", side_effect=ValueError("Expecting value")), patch.object(
+            kis_api, "_kis_post", side_effect=fake_post
+        ):
+            result = kis_api._place_order_kr("005930", 1, 70000.0, "buy", "token")
+
+        self.assertTrue(result["success"])
+        self.assertNotIn("hashkey", seen["headers"])
+
     def test_kr_cancel_order_body_uses_rvsecncl_contract(self) -> None:
         captured: dict = {}
 

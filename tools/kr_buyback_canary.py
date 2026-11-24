@@ -231,11 +231,14 @@ def _buy_gates(dry: bool) -> tuple[int | None, dict]:
 def handled_tickers(rows: list[dict], session: str) -> set[str]:
     """그 세션에 이미 처리한 종목 — 매수 주문 행·종목 건너뜀 행·살아 있거나 접수된 예약 매수. 재실행·아침 실행이 같은 종목을 또 내지 않게."""
     out = set()
+    # 미접수로 종결된 예약(resv_buy_resolved result=not_submitted)은 처리한 것이 아니다 — 다시 예약·매수할 수 있어야 한다
+    void = {r.get("ref_at") for r in rows if r.get("kind") == "resv_buy_resolved" and r.get("result") == "not_submitted"}
     for r in rows:
         k = r.get("kind")
         if ((k == "order" and r.get("side") == "buy" and r.get("session") == session)
                 or (k == "skip" and r.get("session") == session and r.get("ticker"))
-                or (k == "resv_buy" and r.get("target_session") == session and r.get("state") in ("ok", "unknown"))):
+                or (k == "resv_buy" and r.get("target_session") == session and r.get("state") in ("ok", "unknown")
+                    and r.get("at") not in void)):
             out.add(str(r.get("ticker")))
     return out
 

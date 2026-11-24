@@ -203,6 +203,9 @@ def main(argv: list[str] | None = None) -> int:
     if a.notify:
         import sys
         sys.path.insert(0, str(ROOT))
+        # 예약 작업은 봇 환경을 상속하지 않는다 — 텔레그램 자격은 .env.live에서 직접 읽는다
+        from dotenv import load_dotenv
+        load_dotenv(str(ROOT / ".env.live"), override=True)
         import telegram_reporter
         ok = telegram_reporter.send(text, parse_mode="", critical=True)
         print("텔레그램 전송", "성공" if ok else "실패")
