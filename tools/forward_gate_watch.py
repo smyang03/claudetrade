@@ -185,8 +185,25 @@ def verdict(sid: str, s: dict) -> str:
     return "WATCH"
 
 
+def _send(text: str, critical: bool = False) -> bool:
+    """텔레그램 전송. 예약 작업은 봇 환경을 상속하지 않아 자격을 .env.live에서 직접 읽는다(11-24 — 그전엔 미로딩이라
+    주간 현황이 한 번도 전송되지 않았고 실패 흔적도 없었다). 실패는 False — main이 종료 코드에 반영한다."""
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(str(ROOT / ".env.live"), override=False)
+        import telegram_reporter as tg
+        ok = bool(tg.send(text, parse_mode=None, critical=critical))
+    except Exception as exc:  # noqa: BLE001
+        print(f"[GATE] telegram 실패 {exc}")
+        return False
+    if not ok:
+        print("[GATE] telegram 전송 실패")
+    return ok
+
+
 def main() -> int:
     args = sys.argv[1:]
+    rc = 0
     con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True); con.execute("PRAGMA busy_timeout=5000")
     arms = forward_arm_stats(con); con.close()
     verdicts = {sid: verdict(sid, s) for sid, s in arms.items()}
@@ -226,11 +243,7 @@ def main() -> int:
         lines = ["🧪 [VIRTUAL] forward 판정 변화 (신규 전략, 실매수 아님 · 기준=지수 초과분)"]
         lines += [f"- {k}: {a or '-'} → {b}" for k, a, b in notable]
         lines += [f"- ★4조건 신규 셀: {x}" for x in new_stars]
-        try:
-            import telegram_reporter as tg
-            tg.send("\n".join(lines), parse_mode=None, critical=False)
-        except Exception as exc:  # noqa: BLE001
-            print(f"[GATE] telegram 실패 {exc}")
+        _send("\n".join(lines))                        # 비긴급 — 일일 상한에 걸려 버려질 수 있어 종료 코드에 반영하지 않는다
     print(f"[GATE] 변화 {len(notable)}건 · ★신규 {len(new_stars)}")
     if "--weekly" in args:   # 월요일 08:00 주간 다이제스트 — 변화 유무와 무관하게 한 통(운영자 "매주 보고")
         def _cnt(p):
@@ -246,14 +259,10 @@ def main() -> int:
         lines.append(f"- 패닉 마감: 세션 {pf['sessions']}/10 오버나이트={pf['overnight_session_mean']}")
         lines.append(f"- 원장: 공시fast {_cnt(sh / 'kr_event_fast.jsonl')} · 개장충격 {_cnt(sh / 'us_open_impact.jsonl')} · 매도흡수 {_cnt(sh / 'kr_absorption.jsonl')} · 종가동시호가 {_cnt(sh / 'kr_close_auction.jsonl')} · 유예 {_cnt(sh / 'kr_event_preopen_fills.jsonl')}")
         lines.append("- 판정: " + (", ".join(f"{k}={v}" for k, v in verdicts.items() if not str(v).startswith("ACCUMULATING")) or "전부 축적 중"))
-        if "--no-telegram" not in args:
-            try:
-                import telegram_reporter as tg
-                tg.send(chr(10).join(lines), parse_mode=None, critical=False)
-            except Exception as exc:  # noqa: BLE001
-                print(f"[GATE] weekly telegram 실패 {exc}")
+        if "--no-telegram" not in args and not _send(chr(10).join(lines), critical=True):   # 주 1회 보고 — 상한과 무관하게 보낸다
+            rc = 1
         print(chr(10).join(lines))
-    return 0
+    return rc
 
 
 if __name__ == "__main__":

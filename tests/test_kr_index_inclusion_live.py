@@ -152,3 +152,60 @@ def test_due_sells_today_or_overdue_only():
 
 def test_close_pnl_includes_fee_and_tax():
     assert L.close_pnl(10_000, 11_000, 10) == round(10_000 - 21_000 * 10 * 0.00015 - 110_000 * 0.002)
+
+
+def _clock(hh, mm):
+    from datetime import datetime as _dt
+
+    class _C(_dt):
+        @classmethod
+        def now(cls, tz=None):
+            base = _dt(2026, 12, 10, hh, mm, tzinfo=L._KST)
+            return base.astimezone(tz) if tz else base.replace(tzinfo=None)
+    return _C
+
+
+def _held_ledger(tmp_path, monkeypatch):
+    led = tmp_path / "led.jsonl"
+    led.write_text(json.dumps({"kind": "position", "ticker": "000001", "status": "OPEN", "round": "2026-11-20",
+                               "entry_session": "2026-11-23", "exit_session": "2026-12-10", "filled_qty": 7,
+                               "entry_price": 12000.0}) + "\n", encoding="utf-8")
+    monkeypatch.setattr(L, "LEDGER", led)
+    monkeypatch.setattr(L, "_today", lambda: date(2026, 12, 10))
+    return led
+
+
+def test_sell_failure_alerts_and_returns_nonzero(tmp_path, monkeypatch):
+    # 11-24 저녁: 청산 매도 실패가 로그에만 남던 것 — 그 자리에서 알리고 종료 코드 3
+    led = _held_ledger(tmp_path, monkeypatch)
+    sent = []
+    monkeypatch.setattr(L, "cmd_reconcile", lambda reserve=True: 0)
+    monkeypatch.setattr(L, "kr_order_window", lambda kind: (True, ""))
+    monkeypatch.setattr(L, "_kis", lambda: (object(), "tok"))
+    monkeypatch.setattr(L, "place_safely", lambda *a, **k: {"success": False, "order_no": "", "msg": "매도가능수량 부족"})
+    monkeypatch.setattr(L, "_alert", sent.append)
+    assert L.cmd_sell(False) == 3
+    assert len(sent) == 1 and "000001" in sent[0] and "rejected" in sent[0]
+    assert json.loads(led.read_text(encoding="utf-8").splitlines()[-1])["state"] == "rejected"
+
+
+def test_reconcile_alerts_when_broker_holds_less_than_ledger(tmp_path, monkeypatch):
+    _held_ledger(tmp_path, monkeypatch)
+    sent = []
+    monkeypatch.setattr(L, "datetime", _clock(16, 15))
+    monkeypatch.setattr(L, "kr_resv_window", lambda now=None: (False, "창 밖"))
+    monkeypatch.setattr(L, "_alert", sent.append)
+
+    class Bal:
+        qty = 4
+
+        def get_balance(self, token, market="KR", force_refresh=False):
+            return {"stocks": [{"ticker": "000001", "qty": self.qty}]}
+    bal = Bal()
+    monkeypatch.setattr(L, "_kis", lambda: (bal, "tok"))
+    assert L.cmd_reconcile() == 3 and len(sent) == 1 and "000001 원장 7주 > 브로커 4주" in sent[0]
+    sent.clear(); bal.qty = 7
+    monkeypatch.setattr(L, "due_sells", lambda rows, today: [])               # 보유 대조만 본다
+    assert L.cmd_reconcile() == 0 and sent == []
+    sent.clear(); bal.qty = 4
+    assert L.cmd_reconcile(reserve=False) == 0 and sent == []                 # 매도 작업 경유 정산에서는 대조하지 않는다

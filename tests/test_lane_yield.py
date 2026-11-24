@@ -131,7 +131,7 @@ def test_unknown_and_rejected_buys_are_leaks_unless_accepted_later():
             {"kind": "order", "session": "2026-11-17", "ticker": "TODAY", "side": "buy", "success": None, "order_no": "", "at": "t4"},
             {"kind": "order", "session": "2026-11-14", "ticker": "SELL", "side": "sell", "success": None, "order_no": "", "at": "t5"}]
     got = {(x["kind"], x["ticker"]): x["detail"] for x in Y._fill_checks("canary", live, TODAY)}
-    assert set(got) == {("unknown_order", "UNK"), ("unknown_order", "UNK2"), ("rejected", "REJ")}
+    assert set(got) == {("unknown_order", "UNK"), ("unknown_order", "UNK2"), ("rejected", "REJ"), ("sell_failed", "SELL")}
     assert "미접수 확정" in got[("unknown_order", "UNK")] and "브로커 확인 필요" in got[("unknown_order", "UNK2")]
     assert "증거금 부족" in got[("rejected", "REJ")]
 
@@ -145,3 +145,23 @@ def test_kr_today_leaks_includes_todays_session_only(tmp_path):
     (tmp_path / "kr_buyback_canary_live.jsonl").write_text("\n".join(json.dumps(r) for r in live), encoding="utf-8")
     got = {(x["lane"], x["kind"], x["ticker"]) for x in Y.kr_today_leaks(TODAY, sh=tmp_path) if x["lane"] == "canary"}
     assert got == {("canary", "no_record", "111111"), ("canary", "unknown_order", "333333")}
+
+
+def test_sell_leaks_failed_unreconciled_zero_and_partial():
+    """11-24 저녁: 수율 점검이 매수만 봐서 '누수 없음'이 청산 정상을 뜻하지 않았다."""
+    live = [{"kind": "order", "session": "2026-11-13", "ticker": "REJ", "side": "sell", "qty": 5, "success": False, "order_no": "",
+             "msg": "매도가능수량 부족"},
+            {"kind": "order", "session": "2026-11-13", "ticker": "RETRY", "side": "sell", "qty": 5, "success": None, "order_no": ""},
+            {"kind": "order", "session": "2026-11-13", "ticker": "RETRY", "side": "sell", "qty": 5, "success": True, "order_no": "1"},
+            {"kind": "fill", "order_no": "1", "side": "sell", "filled_qty": 5},
+            {"kind": "order", "session": "2026-11-13", "ticker": "LATER", "side": "sell", "qty": 5, "success": None, "order_no": ""},
+            {"kind": "order", "session": "2026-11-14", "ticker": "LATER", "side": "sell", "qty": 5, "success": True, "order_no": "2"},
+            {"kind": "fill", "order_no": "2", "side": "sell", "filled_qty": 5},
+            {"kind": "order", "session": "2026-11-14", "ticker": "NOFILL", "side": "sell", "qty": 5, "success": True, "order_no": "3"},
+            {"kind": "order", "session": "2026-11-14", "ticker": "ZERO", "side": "sell", "qty": 5, "success": True, "order_no": "4"},
+            {"kind": "fill", "order_no": "4", "side": "sell", "filled_qty": 0},
+            {"kind": "order", "session": "2026-11-14", "ticker": "PART", "side": "sell", "qty": 5, "success": True, "order_no": "5"},
+            {"kind": "fill", "order_no": "5", "side": "sell", "filled_qty": 2},
+            {"kind": "order", "session": "2026-11-17", "ticker": "TODAY", "side": "sell", "qty": 5, "success": None, "order_no": ""}]
+    got = {(x["kind"], x["ticker"]) for x in Y._sell_checks("canary", live, TODAY)}
+    assert got == {("sell_failed", "REJ"), ("sell_no_fill", "NOFILL"), ("sell_not_filled", "ZERO"), ("sell_partial", "PART")}

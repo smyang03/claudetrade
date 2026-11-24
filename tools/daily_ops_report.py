@@ -246,6 +246,8 @@ def main() -> int:
         import telegram_reporter
         ok = telegram_reporter.send(text, parse_mode="", critical=True)
         print(f"[ops-report] 전송 {'성공' if ok else '실패'}")
+        if not ok:
+            return 1                                   # 11-24: 전송 실패를 작업 실패로 남긴다(예약 작업 종료 코드 감시에 걸리게)
     return 0
 
 

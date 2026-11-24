@@ -127,6 +127,27 @@ def safe_cash_krw(bal: dict) -> float:
     return min(vals) if vals else 0.0
 
 
+def notify(text: str, tag: str = "lane") -> bool:
+    """레인 공통 텔레그램 알림. 예약 작업은 봇 환경을 상속하지 않아 자격을 .env.live에서 직접 읽는다
+    (11-24 16:30 수율 알림 첫 실행이 이 누락으로 전송 실패). 실패는 예외 없이 False — 호출 측이 종료 코드에 반영한다."""
+    try:
+        import sys
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[1]
+        if str(root) not in sys.path:
+            sys.path.insert(0, str(root))
+        from dotenv import load_dotenv
+        load_dotenv(str(root / ".env.live"), override=False)   # override=False — 테스트가 비워 둔 토큰을 되살리지 않는다
+        import telegram_reporter as tg
+        ok = bool(tg.send(text, parse_mode=None, critical=True))
+    except Exception as exc:  # noqa: BLE001
+        print(f"[{tag}] 텔레그램 실패: {type(exc).__name__}")
+        return False
+    if not ok:
+        print(f"[{tag}] 텔레그램 전송 실패")
+    return ok
+
+
 def place_safely(kis: Any, ticker: str, qty: int, price: float, side: str, token: Any, **kw) -> dict:
     try:
         res = kis.place_order(ticker, qty, price, side, token, **kw)
@@ -136,12 +157,15 @@ def place_safely(kis: Any, ticker: str, qty: int, price: float, side: str, token
 
 
 def place_buy_with_recheck(kis: Any, token: Any, ticker: str, qty: int, *, session: str, waits: tuple = (5, 10),
-                           sleep=None, window_ok=None) -> dict:
-    """KR 시장가 매수 + 접수 불명이면 브로커 당일 주문조회로 확인한 뒤 1회만 다시 낸다(11-24).
+                           sleep=None) -> dict:
+    """KR 시장가 매수 + 접수 불명 처리. **여기서는 다시 내지 않는다**(11-24 저녁 개정).
 
-    11-24 실측: canary 234340 장전 매수가 KIS 응답 깨짐(JSONDecodeError)으로 unknown이 됐고 재시도가 없어 그날 신호를 놓쳤다
-    (브로커에 주문 없음). kis_api._place_order_kr이 HTTP 500에 쓰는 절차와 같다 — 조회에 있으면 복구, 조회가 성공했는데
-    두 번 다 없으면 재제출, 조회 자체가 실패하면 unknown 그대로(이중 매수 방지 — 재제출 안 함)."""
+    접수 불명은 브로커 당일 주문조회로 두 번 확인해 있으면 복구하고, 없으면 unknown 그대로 돌려준다.
+    그전에는 조회에 두 번 없으면 여기서 1회 재제출했는데, kis_api._place_order_kr이 이미 HTTP 500에 조회 뒤 1회 재제출을
+    하므로 한 번의 매수 시도에 주문 전송이 최대 4회까지 겹쳤다(조회 반영이 늦으면 이중 매수). 예외 종류로 '미전송 확실'을
+    가르는 것도 안 된다 — 내부 재제출의 두 번째 전송이 연결 실패로 끝나면 첫 전송(HTTP 500, 접수 불명)이 가려진다.
+    재제출의 소유자는 다음 매수 실행(08:50) 하나다: resolve_unknown_order_rows(buy_min_age_sec)로 '충분히 지난 뒤에도
+    브로커에 없음'을 확인한 다음 일반 계획으로 다시 낸다."""
     import time as _time
     res = place_safely(kis, ticker, qty, 0, "buy", token, market="KR")
     if order_state(res) != "unknown":
@@ -156,11 +180,7 @@ def place_buy_with_recheck(kis: Any, token: Any, ticker: str, qty: int, *, sessi
             return {**res, "msg": f"{first}; recheck_failed:{type(exc).__name__}"}
         if truth and truth.get("order_no"):
             return {"success": True, "order_no": str(truth["order_no"]), "msg": f"recovered_after_unknown; {first}"[:240]}
-    ok, why = (window_ok or (lambda: kr_order_window("open_auction")))()
-    if not ok:
-        return {**res, "msg": f"{first}; retry_skipped:{why}"}
-    res2 = place_safely(kis, ticker, qty, 0, "buy", token, market="KR")
-    return {**res2, "msg": f"{res2.get('msg') or ''} (retry_after_unknown: {first})"[:240], "retried": True}
+    return {**res, "msg": f"{first}; not_found_after_recheck(재제출 안 함)"[:240]}
 
 
 def reserve_safely(kis: Any, ticker: str, qty: int, price: float, side: str, token: Any) -> dict:
@@ -407,13 +427,28 @@ def unresolved_unknown_orders(rows: list[dict]) -> list[dict]:
             and r.get("at") not in resolved]
 
 
-def resolve_unknown_order_rows(kis: Any, token: Any, rows: list[dict], *, now: datetime | None = None) -> tuple[list[dict], list[str]]:
+def _row_age_sec(row: dict, now: datetime) -> float | None:
+    try:
+        at = datetime.fromisoformat(str(row.get("at")))
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=timezone.utc)
+        return (now - at).total_seconds()
+    except (TypeError, ValueError):
+        return None
+
+
+def resolve_unknown_order_rows(kis: Any, token: Any, rows: list[dict], *, now: datetime | None = None,
+                               buy_min_age_sec: int | None = None) -> tuple[list[dict], list[str]]:
     """unknown 주문을 브로커 당일 주문체결조회로 확인. 찾으면 주문번호를 복구한 order 행(recovered_from_at)을,
-    당일 장이 끝났는데도 없으면 order_resolved(not_found) 행을 돌려준다. 조회 실패는 건너뛴다(다음 실행에서 재시도)."""
+    당일 장이 끝났는데도 없으면 order_resolved(not_found) 행을 돌려준다. 조회 실패는 건너뛴다(다음 실행에서 재시도).
+    buy_min_age_sec를 주면(11-24 저녁) 당일 매수도 원장 기록 뒤 그만큼 지났는데 조회에 없으면 미접수로 확정한다 —
+    매수 재제출의 단일 소유자인 다음 매수 실행이 쓴다(접수된 주문은 장전에도 주문체결조회에 바로 보인다)."""
     now = _now_kst(now)
     out, notes = [], []
     for o in unresolved_unknown_orders(rows):
         sess = str(o.get("session") or "")
+        age = _row_age_sec(o, now)
+        aged = buy_min_age_sec is not None and age is not None and age >= buy_min_age_sec
         try:
             truth = kis.find_kr_order_truth_by_session(token, ticker=o["ticker"], side=o["side"],
                                                        session=sess.replace("-", ""), qty=int(o.get("qty") or 0))
@@ -425,13 +460,37 @@ def resolve_unknown_order_rows(kis: Any, token: Any, rows: list[dict], *, now: d
                         "msg": "recovered_from_broker", "recovered_from_at": o.get("at"),
                         "at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
             notes.append(f"{o['ticker']} {o['side']} {sess} unknown → 브로커 주문 {truth['order_no']} 복구")
-        elif o.get("side") == "sell" or sess < now.date().isoformat() or now.time() >= time(16, 0):
+        elif o.get("side") == "sell" or sess < now.date().isoformat() or now.time() >= time(16, 0) or aged:
             # 매도는 조회가 성공했는데 없으면 바로 미접수 확정(접수된 주문은 즉시 체결조회에 보인다) → 같은 날 재매도 길을 연다.
             # 매수는 이중 매수 위험이 있어 당일 장 마감(16:00) 뒤에만 확정한다.
             out.append({"kind": "order_resolved", "ref_at": o.get("at"), "ticker": o["ticker"], "side": o["side"],
                         "session": sess, "result": "not_found", "at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
             notes.append(f"{o['ticker']} {o['side']} {sess} unknown → 브로커에 없음(미접수 확정)")
     return out, notes
+
+
+def fill_pending(order: dict, filled: int, today: str, now: datetime | None = None) -> bool:
+    """체결 대사를 아직 확정하면 안 되는가 — 당일 주문이 주문 수량만큼 다 체결되지 않았고 장이 안 끝났으면(16:00 전) True.
+    fill 행은 주문당 한 번만 쓰고 그 뒤 다시 조회하지 않으므로(체결 통계·손익이 한 행 전제), 일부 체결 상태에서 쓰면
+    나머지 체결을 영영 못 읽어 원장 수량이 실제 보유와 어긋난다(11-24 Codex 지적). 최종 상태가 될 때까지 미룬다."""
+    if str(order.get("session") or "") != today or _now_kst(now).time() >= time(16, 0):
+        return False
+    return int(filled or 0) < int(order.get("qty") or 0) or int(filled or 0) == 0
+
+
+def holdings_shortfall(positions: dict[str, dict], stocks: list[dict]) -> list[str]:
+    """원장 OPEN 보유(체결 수량 있는 것)보다 브로커 보유가 적은 종목 — 알림 전용, 원장은 고치지 않는다.
+    브로커가 더 많은 쪽은 정상일 수 있다(다른 레인·봇·운영자 수동 보유가 같은 종목일 수 있음)."""
+    held: dict[str, int] = {}
+    for s in stocks or []:
+        tk = str(s.get("ticker") or "").strip()
+        held[tk] = held.get(tk, 0) + int(float(s.get("qty") or 0))
+    out = []
+    for tk, p in positions.items():
+        want = int(p.get("filled_qty") or 0)
+        if p.get("status") == "OPEN" and want > 0 and held.get(str(tk).strip(), 0) < want:
+            out.append(f"{tk} 원장 {want}주 > 브로커 {held.get(str(tk).strip(), 0)}주")
+    return out
 
 
 def slip_stats(rows: list[dict], side: str = "buy") -> dict | None:

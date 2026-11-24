@@ -11,6 +11,7 @@ canary 10월 신호 6건 중 3건 누락(DNS·PC 절전), 패닉 미매도, T1 Y
   no_record   신호가 있는데 그 세션의 주문·건너뜀 기록이 없다 — 작업이 안 돌았거나 중간에 죽음
   no_fill     주문은 있는데 체결 대사 행이 없다(주문 다음 날 이후)
   not_filled  대사 결과 0주(거부·미체결) — 거부 사유가 있으면 함께
+  sell_failed / sell_no_fill / sell_not_filled / sell_partial  청산 매도가 접수·체결로 안 이어짐(11-24 저녁 추가)
 """
 from __future__ import annotations
 
@@ -70,9 +71,45 @@ def _unaccepted_checks(lane: str, live: list[dict], today: date) -> list[dict]:
     return out
 
 
+def _sell_checks(lane: str, live: list[dict], today: date) -> list[dict]:
+    """청산 매도 누수(11-24 저녁 — 그전에는 매수만 봐서 '누수 없음'이 청산 정상을 뜻하지 않았다).
+    접수 실패(불명·거부)는 그 종목이 같은 세션이나 그 뒤에 접수된 매도가 있으면 해소된 것으로 본다(09:10 재매도·예약매도 전송).
+    접수된 매도는 체결 대사 행이 없거나 0주거나 주문 수량보다 적으면 누수."""
+    fills = {r.get("order_no"): r for r in live if r.get("kind") == "fill"}
+    sells = [r for r in live if r.get("kind") == "order" and r.get("side") == "sell"]
+    ok_sess: dict[str, str] = {}
+    for r in sells:
+        if r.get("success") and r.get("order_no"):
+            ok_sess[str(r.get("ticker"))] = max(ok_sess.get(str(r.get("ticker")), ""), str(r.get("session") or ""))
+    out, seen = [], set()
+    for o in sells:
+        sess, tk = str(o.get("session") or ""), str(o.get("ticker"))
+        if not _in_window(sess, today):
+            continue
+        if not (o.get("success") and o.get("order_no")):
+            if (sess, tk) in seen or ok_sess.get(tk, "") >= sess:
+                continue
+            seen.add((sess, tk))
+            what = "접수 불명" if o.get("success") is None else "거부"
+            out.append({"lane": lane, "kind": "sell_failed", "session": sess, "ticker": tk,
+                        "detail": f"청산 매도 {what} — {str(o.get('msg') or '')[:60]}"})
+            continue
+        f = fills.get(o.get("order_no"))
+        got = int((f or {}).get("filled_qty") or 0)
+        if f is None:
+            out.append({"lane": lane, "kind": "sell_no_fill", "session": sess, "ticker": tk,
+                        "detail": "청산 매도 주문은 있는데 체결 대사 기록 없음"})
+        elif got == 0:
+            out.append({"lane": lane, "kind": "sell_not_filled", "session": sess, "ticker": tk, "detail": "청산 매도 체결 0주"})
+        elif got < int(o.get("qty") or 0):
+            out.append({"lane": lane, "kind": "sell_partial", "session": sess, "ticker": tk,
+                        "detail": f"청산 매도 일부 체결 {got}/{o.get('qty')}주"})
+    return out
+
+
 def _fill_checks(lane: str, live: list[dict], today: date) -> list[dict]:
     fills = {r.get("order_no"): r for r in live if r.get("kind") == "fill"}
-    out = _unaccepted_checks(lane, live, today)
+    out = _unaccepted_checks(lane, live, today) + _sell_checks(lane, live, today)
     for o in live:
         if o.get("kind") != "order" or o.get("side") != "buy" or not o.get("success") or not _in_window(o.get("session"), today):
             continue
@@ -196,7 +233,7 @@ def main(argv: list[str] | None = None) -> int:
     if not leaks:
         print("오늘 KR 실행 누수 없음")
         return 0
-    text = "\n".join([f"⚠️ 오늘 KR 신호 중 못 산 것 {len(leaks)}건"]
+    text = "\n".join([f"⚠️ 오늘 KR 실행 누수 {len(leaks)}건(못 산 신호·안 된 청산)"]
                      + [f"  {x['lane']} {x['ticker']}: {x['detail']}" for x in leaks[:12]]
                      + ["조치: 접수 불명·거부는 브로커 보유·주문 내역 확인"])
     print(text)

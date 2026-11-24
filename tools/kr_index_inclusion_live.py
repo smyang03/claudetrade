@@ -41,6 +41,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 from live_lane_common import (KST as _KST, kr_order_window, kr_wait_for_delayed_open, live_sell_order_exists, order_state,  # noqa: E402
                               place_safely, reserve_exit_rows, kr_resv_window, resolve_unknown_order_rows,
+                              fill_pending, holdings_shortfall,
                               safe_cash_krw, unresolved_unknown_orders, absorb_transmitted_resv_rows,
                               resv_rows_to_absorb)
 
@@ -371,6 +372,7 @@ def cmd_sell(dry: bool) -> int:
     if not due:
         print("[idx-incl] 오늘 청산 없음"); return 0
     kis = token = None
+    bad: list[str] = []
     for p in due:
         tk = p["ticker"]
         if live_sell_order_exists(rows, today.isoformat(), tk):
@@ -389,6 +391,11 @@ def cmd_sell(dry: bool) -> int:
         _append([{"kind": "order", "session": today.isoformat(), "round": p["round"], "ticker": tk, "side": "sell",
                   "qty": int(p["filled_qty"]), "order_no": res.get("order_no", ""), "success": res.get("success"),
                   "state": order_state(res), "msg": str(res.get("msg") or "")[:160], "at": _now_iso()}])
+        if order_state(res) != "ok":                   # 11-24 저녁: 청산 실패를 그 자리에서 알린다
+            bad.append(f"{tk} x{p['filled_qty']} {order_state(res)} {str(res.get('msg') or '')[:40]}")
+    if bad:
+        _alert(f"⚠️ L7 지수편입 청산 매도 {len(bad)}건 실패 {today}: " + "; ".join(bad[:5]))
+        return 3
     return 0
 
 
@@ -426,8 +433,8 @@ def cmd_reconcile(reserve: bool = True) -> int:
             kis, token = _kis()
         f = kis.get_order_fill_kr(token, o["order_no"], o["ticker"], o["session"].replace("-", ""))
         filled = int((f or {}).get("filled_qty") or 0)
-        if f is None or (filled == 0 and o["session"] == today_s and datetime.now(_KST).hour < 16):
-            continue
+        if f is None or fill_pending(o, filled, today_s):
+            continue                                   # 당일 주문은 전량 체결이거나 장이 끝난 뒤(16:00)에만 확정(11-24 저녁)
         px = float(f.get("fill_price") or 0)
         out.append({"kind": "fill", "order_no": o["order_no"], "ticker": o["ticker"], "side": o["side"],
                     "filled_qty": filled, "fill_price": px, "at": _now_iso()})
@@ -461,6 +468,22 @@ def cmd_reconcile(reserve: bool = True) -> int:
             print(f"[idx-incl] ⚠️ 청산 지연 {p['ticker']}(청산 세션 {p['exit_session']}) — 예약매도: {why}")
             if new:
                 _append(new); rows = _read(LEDGER)
+            rc = 3
+    pos_now = _positions(rows)
+    if reserve and now.time() >= datetime.strptime("16:00", "%H:%M").time() and any(
+            p.get("status") == "OPEN" and p.get("filled_qty") for p in pos_now.values()):
+        # 원장 보유 ≤ 브로커 보유여야 한다(11-24 저녁, 알림 전용 — 원장은 고치지 않는다)
+        try:
+            if kis is None:
+                kis, token = _kis()
+            short = holdings_shortfall(pos_now, kis.get_balance(token, market="KR", force_refresh=True).get("stocks", []))
+        except Exception as exc:  # noqa: BLE001
+            print(f"[idx-incl] 보유 대조 실패({type(exc).__name__}) — 다음 정산에서 재시도")
+            short = []
+        if short:
+            for s in short:
+                print(f"[idx-incl] ⚠️ 보유 불일치 — {s}")
+            _alert("⚠️ L7 지수편입 보유 불일치(원장 > 브로커)\n" + "\n".join(short[:8]))
             rc = 3
     return rc
 
