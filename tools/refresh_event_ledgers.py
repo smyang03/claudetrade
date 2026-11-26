@@ -36,7 +36,7 @@ LOG_DIR = ROOT / "logs" / "event_ledgers"
 #  · 남은 예산이 없으면 **시작하지 않는다**. 시작해서 중간에 죽으면 로그도 안 남는다.
 TOTAL_BUDGET = 4800      # 5400에서 여유 10분
 STEP_TIMEOUT = 900       # 한 단계 최대 15분 — 느린 수집기는 전부 재개 가능하다(아래 확인)
-#   · earnings_dates: 종목 단위 재개(state 파일). 주 1회만 대량(09-14 9s / 09-15 2267s).
+#   · earnings_dates: 11-26 전용 작업으로 분리(아래 STEPS 주석).
 #   · insider_reason: --max 1500 일한도라 원래 잘라 쓴다(≈320s).
 #   · form4_daily: days_done 커서로 재개. insider_*: refresh-days 증분.
 #   잘려도 다음날 이어받으므로 손실은 "하루 지연"이지 "구멍"이 아니다.
@@ -61,7 +61,9 @@ STEPS = [
     ("form4_daily", ["tools/edgar_form4_daily.py", "--from", "2026-04-01", "--max-days", "20"]),
     ("krx_alert", ["tools/krx_market_alert_collector.py"]),
     ("insider_reason", ["tools/dart_insider_reason.py", "--max", "1500"]),      # 09-08: 소유보고 본문 사유(장내매수 구분), 하루 1,500건
-    ("earnings_dates", ["tools/us_earnings_dates_cache.py", "--refresh-days", "7"]),
+    # earnings_dates(us_earnings_dates_cache)는 11-26에 전용 작업 claudetrade_us_earnings_dates(평일 17:00·19:30)로 분리했다.
+    # 종목당 1요청이라 600종목쯤에서 15분 제한에 걸려 주 3회 이 작업 전체가 실패로 끝났다. 여기 다시 넣지 말 것 —
+    # 원장을 쓰는 프로세스가 둘이 되면 줄이 섞인다.
     ("independent_inputs", ["tools/collect_independent_research_inputs.py"]),
     ("independent_research", ["tools/independent_research_watch.py"]),  # research only; verified inputs required
 ]
