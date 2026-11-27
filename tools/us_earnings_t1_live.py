@@ -31,7 +31,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
-from live_lane_common import order_state, place_safely  # noqa: E402
+from live_lane_common import notify, order_state, place_safely  # noqa: E402
 
 SHADOW = ROOT / "data" / "shadow" / "us_earnings_t1_shadow.jsonl"
 LEDGER = ROOT / "data" / "shadow" / "us_earnings_t1_live.jsonl"
@@ -223,6 +223,36 @@ def _sessions_between(d0: str, d1) -> int:
     return sum(1 for x in days if str(x) > d0 and x < d1) + 1
 
 
+def recover_unknown_us(kis, token, ticker: str, side: str, qty: int, session: str, known: set) -> tuple[str, str, str]:
+    """접수 불명(예외·응답 없음) 주문을 브로커 해외 주문체결조회로 되짚는다(11-27, 캐너리 place_buy_with_recheck와 같은 원칙).
+    같은 종목·방향·수량이고 원장에 없는 주문번호가 **정확히 하나**일 때만 복구한다. 여럿이면 모호(어느 것이 우리 것인지
+    모름), 조회 실패면 불명 그대로 — 어느 경우도 여기서 다시 내지 않는다(kis_api가 HTTP 500 뒤 이미 1회 재제출한다).
+    반환 (state, order_no, note): state ∈ ok / unknown."""
+    dates = []
+    for d in (str(session).replace("-", ""), datetime.now().strftime("%Y%m%d")):
+        if d not in dates:
+            dates.append(d)
+    rows = []
+    try:
+        for d in dates:
+            rows.extend(kis.inquire_ccnl_us(token, start_date=d, end_date=d, ticker=ticker) or [])
+    except Exception as exc:  # noqa: BLE001
+        return "unknown", "", f"recheck_failed:{type(exc).__name__}"
+    cand = {str(r.get("order_no") or "").strip() for r in rows
+            if str(r.get("ticker") or "").upper() == ticker.upper() and r.get("side") == side
+            and int(r.get("order_qty") or r.get("qty") or 0) == int(qty)}
+    cand = {c for c in cand if c and c not in known}
+    if len(cand) == 1:
+        return "ok", cand.pop(), "recovered_after_unknown"
+    if len(cand) > 1:
+        return "unknown", "", f"ambiguous_after_unknown:{len(cand)}"
+    return "unknown", "", "not_found_after_recheck"
+
+
+def _known_order_nos() -> set:
+    return {str(r.get("order_no")).strip() for r in _read(LEDGER) if r.get("kind") == "order" and str(r.get("order_no") or "").strip()}
+
+
 # ------------------------------------------------------------------ buy
 def cmd_buy(dry: bool) -> int:
     enabled, cfg = _env_gate()
@@ -289,6 +319,7 @@ def cmd_buy(dry: bool) -> int:
     if skips and not dry:                              # 실행 수율 추적(10-30) — 쉐도우 선정 → 실주문 → 사유
         _append([{"kind": "skip", "session": today, "reason": why, "ticker": tk, "score": x.get("score"),
                   "close_a": x.get("close_a"), "n_candidates": len(sigs), "at": _now_iso()} for tk, x, why in skips])
+    failed = []
     for p in plans:
         print(f"[T1 live] {'(dry) ' if dry else ''}LOO 매수 {p['ticker']} x{p['qty']} 한도 ${p['limit']} "
               f"(전일종가 ${p['close_a']:.2f}, 약 {p['cost_krw']:,}원, score {p['score']:.4f})")
@@ -296,6 +327,10 @@ def cmd_buy(dry: bool) -> int:
             continue
         res = place_safely(kis, p["ticker"], p["qty"], p["limit"], "buy", token, market="US", ord_dvsn="32")
         state = order_state(res)
+        if state == "unknown":
+            state, ono, note = recover_unknown_us(kis, token, p["ticker"], "buy", p["qty"], today, _known_order_nos())
+            res = {**res, "order_no": ono or res.get("order_no", ""), "success": True if state == "ok" else None,
+                   "msg": f"{note} | {res.get('msg', '')}"[:240]}
         _append([{"kind": "order", "session": today, "ticker": p["ticker"], "side": "buy", "ord_dvsn": "32",
                   "qty": p["qty"], "limit": p["limit"], "exchange": p["exchange"], "limit_rule": p["limit_rule"],
                   "ref_price": p["ref_price"], "order_no": res.get("order_no", ""), "success": res.get("success"),
@@ -305,6 +340,11 @@ def cmd_buy(dry: bool) -> int:
                    if state != "rejected" else []))          # unknown도 OPEN(리뷰 H3)
         if state == "unknown":
             print(f"  ⚠️ {p['ticker']} 주문 접수 여부 불명 — 브로커 확인 필요: {res.get('msg')}")
+        if state != "ok":
+            failed.append(f"{p['ticker']} x{p['qty']} {state} {str(res.get('msg') or '')[:100]}")
+    if failed:                                          # 11-27: 캐너리처럼 그 자리에서 알린다 — 전에는 print만 남았다
+        notify("⚠️ T1 LOO 매수 실패/불명 — 브로커 미체결·체결 확인 필요\n" + "\n".join(failed), tag="t1")
+        return 3
     return 0
 
 
@@ -326,6 +366,7 @@ def cmd_sell(dry: bool) -> int:
     if not due:
         print("[T1 live] 오늘 만기 없음"); return 0
     kis, token = (None, None) if dry else _kis()
+    failed = []
     for tk, p, n in due:
         if any(r.get("kind") == "order" and r.get("side") == "sell" and r.get("ticker") == tk
                and r.get("session") == str(today) for r in _read(LEDGER)):
@@ -334,9 +375,19 @@ def cmd_sell(dry: bool) -> int:
         if dry:
             continue
         res = place_safely(kis, tk, int(p["filled_qty"]), 0, "sell", token, market="US", ord_dvsn="31")
+        if order_state(res) == "unknown":
+            st, ono, note = recover_unknown_us(kis, token, tk, "sell", int(p["filled_qty"]), str(today), _known_order_nos())
+            res = {**res, "order_no": ono or res.get("order_no", ""), "success": True if st == "ok" else None,
+                   "msg": f"{note} | {res.get('msg', '')}"[:240]}
         _append([{"kind": "order", "session": str(today), "ticker": tk, "side": "sell", "ord_dvsn": "31",
                   "qty": int(p["filled_qty"]), "order_no": res.get("order_no", ""), "success": res.get("success"),
                   "state": order_state(res), "msg": res.get("msg", ""), "at": _now_iso()}])
+        if order_state(res) != "ok":
+            failed.append(f"{tk} x{p['filled_qty']} {order_state(res)} {str(res.get('msg') or '')[:100]}")
+    if failed:                                          # 만기 매도 실패는 다음 세션까지 노출이 남는다 — 즉시 알림
+        notify("⚠️ T1 MOO 만기 매도 실패/불명 — 브로커 확인 필요(같은 세션 재시도 없음, 다음 세션에 다시 냄)\n"
+               + "\n".join(failed), tag="t1")
+        return 3
     return 0
 
 

@@ -158,7 +158,7 @@ def main(argv: list[str] | None = None, *, fetch=None, tickers: list[str] | None
         print(f"[EARN] 발표 임박(±{soon_days}일) {len(soon)}종목 · 그중 오늘 대상 {sum(1 for t in todo if t in soon)} · 전체 대상 {left}")
     if max_n is not None:
         todo = todo[:max_n]
-    n = 0; rows = 0; fails = 0
+    n = 0; rows = 0; fails = 0; soon_bad: list[str] = []
     out.parent.mkdir(parents=True, exist_ok=True)
     with out.open("a", encoding="utf-8", buffering=1 << 16) as fh:   # 종목 한 건(약 6KB)이 OS 쓰기 한 번에 들어가게
         for tk in todo:
@@ -167,18 +167,32 @@ def main(argv: list[str] | None = None, *, fetch=None, tickers: list[str] | None
                 ed = fetch(tk)
             except Exception as exc:  # noqa: BLE001
                 fails += 1; st["tried"][tk] = stamp
+                if tk in soon:
+                    soon_bad.append(tk)
                 print(f"[EARN] {tk} 실패 {exc}"); sleep(1.0); continue
+            if ed is None or not len(ed):
+                # 빈 응답(11-27 Codex): ETF처럼 원래 없는 종목이면 받은 것으로 친다. 발표 임박 종목의 빈 응답은 일시 장애일
+                # 수 있어 받은 것으로 치지 않는다 — 그러면 소비자가 옛 예정일을 최신으로 보고, 주기만큼 다시 안 받는다.
+                if tk in soon:
+                    st["tried"][tk] = stamp; soon_bad.append(tk); fails += 1
+                    print(f"[EARN] {tk} 빈 응답(발표 임박 — 다음 회차 재시도)"); sleep(SLEEP); continue
+                st["tried"].pop(tk, None); st["done"][tk] = stamp
+                sleep(SLEEP); continue
             st["tried"].pop(tk, None)
-            if ed is not None and len(ed):
-                recs = _rows(tk, ed, fetched_at)
-                fh.write("".join(json.dumps(r) + "\n" for r in recs)); fh.flush()      # 종목 단위로 한 번에 — 반쪽 줄 방지
-                rows += len(recs)
+            recs = _rows(tk, ed, fetched_at)
+            fh.write("".join(json.dumps(r) + "\n" for r in recs)); fh.flush()      # 종목 단위로 한 번에 — 반쪽 줄 방지
+            rows += len(recs)
             st["done"][tk] = stamp
             if n % 50 == 0:
                 _save_state(state, st); print(f"[EARN] {n}종목 · {rows}행 · 실패 {fails}")
             sleep(SLEEP)
     _save_state(state, st)
     print(f"[EARN] 완료 — 종목 {n} · 행 {rows} · 실패 {fails} · 남은 대상 {left - n}")
+    # 작업 성공 = 데이터 성공이 되게(11-27 Codex): 발표 임박 종목 실패가 있거나 실패가 처리분의 20% 이상이면 rc 1 —
+    # 08:00 아침 요약의 실패 작업에 뜬다.
+    if soon_bad or (n and fails / n >= 0.2):
+        print(f"[EARN] ⚠️ 데이터 실패 — 임박 종목 {len(soon_bad)}개({', '.join(soon_bad[:10])}) · 실패율 {fails}/{n}")
+        return 1
     return 0
 
 

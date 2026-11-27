@@ -61,7 +61,7 @@ def test_failing_ticker_goes_to_back_and_is_not_marked_done(tmp_path):
         return _ed()
 
     rc, calls, rows, st = _run(tmp_path, ["BAD", "OK1", "OK2"], argv=["--max", "2"], fetch=boom)
-    assert rc == 0 and calls == ["BAD", "OK1"]
+    assert rc == 1 and calls == ["BAD", "OK1"]               # 처리 2건 중 1건 실패(50%) — 데이터 실패로 rc 1
     assert "BAD" not in st["done"] and "BAD" in st["tried"] and {r["ticker"] for r in rows} == {"OK1"}
     later = datetime(2026, 11, 27, 8, 0, tzinfo=timezone.utc)
     out, state = tmp_path / "e.jsonl", tmp_path / "e.state.json"
@@ -150,3 +150,22 @@ def test_soon_off_by_default_keeps_plain_cycle(tmp_path):
     calls = []
     C.main([], fetch=lambda tk: (calls.append(tk), _ed())[1], tickers=["SOON"], out=out, state=state, now=NOW, sleep=lambda s: None)
     assert calls == []
+
+def test_empty_response_for_soon_ticker_is_retried_and_fails_rc(tmp_path):
+    """임박 종목의 빈 응답을 받은 것으로 치면 옛 예정일이 최신으로 남고 하루 더 안 받는다(11-27 Codex)."""
+    out, cal, state = tmp_path / "e.jsonl", tmp_path / "cal.json", tmp_path / "e.state.json"
+    _seed(out, [{"ticker": "SOON", "date": "2026-11-30", "fetched_at": "2026-11-20T08:00:00+00:00"}])
+    cal.write_text("{}", encoding="utf-8")
+    rc = C.main(["--soon-days", "7"], fetch=lambda tk: None, tickers=["SOON", "ETF"], out=out, state=state, now=NOW,
+                sleep=lambda s: None, calendar=cal)
+    st = json.loads(state.read_text(encoding="utf-8"))
+    assert rc == 1
+    assert "SOON" not in st["done"] and "SOON" in st["tried"]
+    assert "ETF" in st["done"]                                # 원래 실적이 없는 종목은 받은 것으로
+
+
+def test_many_failures_return_rc1(tmp_path):
+    def boom(tk):
+        raise RuntimeError("429")
+    rc, calls, _, _ = _run(tmp_path, ["A", "B", "C"], fetch=boom)
+    assert rc == 1 and calls == ["A", "B", "C"]
