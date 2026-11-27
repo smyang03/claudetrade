@@ -32,7 +32,7 @@ class FakeKis:
             raise r
         return r
 
-    def find_kr_order_truth_by_session(self, token, *, ticker, side, session, qty=0):
+    def find_kr_order_truth_by_session(self, token, *, ticker, side, session, qty=0, exclude_order_nos=()):
         r = self.truths.pop(0)
         if isinstance(r, Exception):
             raise r

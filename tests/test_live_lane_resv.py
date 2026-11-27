@@ -108,7 +108,7 @@ def test_unknown_orders_are_recovered_or_closed():
 
     class Found:
         def find_kr_order_truth_by_session(self, token, **kw):
-            assert kw == {"ticker": "229200", "side": "sell", "session": "20261021", "qty": 29}
+            assert kw == {"ticker": "229200", "side": "sell", "session": "20261021", "qty": 29, "exclude_order_nos": ()}
             return {"order_no": "0016500000", "order_qty": 29}
 
     class NotFound:

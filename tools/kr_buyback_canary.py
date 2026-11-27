@@ -277,8 +277,10 @@ def _settle_resv_buys(rows: list[dict], kis, token, *, morning: bool) -> tuple[l
             # 닫기 전에 그 세션의 실제 매수 주문을 한 번 더 찾는다 — 예약 조회가 어긋났는데 브로커는 체결한 경우
             # 포지션을 닫으면 봇 격리가 풀린다(예약번호 없는 unknown 예약은 종목·수량·날짜로만 매칭된다).
             try:
-                truth = kis.find_kr_order_truth_by_session(token, ticker=tk, side="buy", session=tgt.replace("-", ""),
-                                                           qty=int(r.get("qty") or 0))
+                truth = kis.find_kr_order_truth_by_session(
+                    token, ticker=tk, side="buy", session=tgt.replace("-", ""), qty=int(r.get("qty") or 0),
+                    exclude_order_nos=tuple(str(x.get("order_no")).strip() for x in rows
+                                            if x.get("kind") == "order" and str(x.get("order_no") or "").strip()))
             except Exception as exc:  # noqa: BLE001
                 notes.append(f"⚠️ {tk} 예약 매수 seq={seq} {status} — 당일 주문 조회 실패({type(exc).__name__}), 판정 보류")
                 continue

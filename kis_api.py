@@ -3890,9 +3890,17 @@ def cancel_reserved_order_kr(token, rsvn_seq: str, rsvn_orgno: str, rsvn_ord_dt:
     return {"success": r.get("rt_cd") == "0", "msg": r.get("msg1") or r.get("msg") or r.get("msg_cd", ""), "raw": r}
 
 
-def find_kr_order_truth_by_session(token, *, ticker: str, side: str, session: str, qty: int = 0) -> Optional[dict]:
+class AmbiguousOrderTruth(RuntimeError):
+    """주문번호 없이 찾은 당일 주문 후보가 둘 이상 — 어느 것이 우리 주문인지 모른다(11-27)."""
+
+
+def find_kr_order_truth_by_session(token, *, ticker: str, side: str, session: str, qty: int = 0,
+                                   exclude_order_nos=()) -> Optional[dict]:
     """주문번호를 모르는 주문(접수 응답을 못 받은 unknown, 예약주문 전송분)을 당일 주문체결조회로 찾는다.
-    session YYYYMMDD. 같은 종목·방향·(수량) 행 중 가장 늦은 것. 없으면 None, 조회 실패는 예외 그대로."""
+    session YYYYMMDD. 같은 종목·방향·(수량) 행 중 exclude_order_nos(이미 원장에 있는 번호)를 뺀 것이 **하나**면 그 행,
+    없으면 None, **둘 이상이면 AmbiguousOrderTruth**(11-27 Codex 지적 — 전에는 가장 늦은 것을 그냥 골라 수동 주문·중복
+    주문을 우리 것으로 귀속시킬 수 있었다). 호출자(레인 도구)는 예외를 '판정 보류·다시 내지 않음'으로 처리한다.
+    조회 실패도 예외 그대로."""
     side_code = "02" if side == "buy" else "01"
     rows = inquire_daily_ccld_kr(token, start_date=session, end_date=session, ticker=str(ticker or "").strip(),
                                  side_code=side_code, filled_code="00")
@@ -3906,9 +3914,13 @@ def find_kr_order_truth_by_session(token, *, ticker: str, side: str, session: st
         if qty and rq and rq != int(qty):
             continue
         hits.append(row)
+    skip = {str(x).strip().lstrip("0") for x in (exclude_order_nos or ()) if str(x).strip()}
+    hits = [r for r in hits if str(r.get("order_no", "") or "").strip().lstrip("0") not in skip]
     if not hits:
         return None
-    hits.sort(key=lambda r: (str(r.get("order_time", "") or ""), str(r.get("order_no", "") or "")), reverse=True)
+    if len({str(r.get("order_no", "") or "").strip() for r in hits}) > 1:
+        raise AmbiguousOrderTruth(f"{ticker} {side} {session} qty={qty} 후보 {len(hits)}건: "
+                                  + ",".join(str(r.get("order_no", "")) for r in hits[:5]))
     return hits[0]
 
 

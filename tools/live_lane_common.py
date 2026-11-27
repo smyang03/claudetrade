@@ -157,7 +157,7 @@ def place_safely(kis: Any, ticker: str, qty: int, price: float, side: str, token
 
 
 def place_buy_with_recheck(kis: Any, token: Any, ticker: str, qty: int, *, session: str, waits: tuple = (5, 10),
-                           sleep=None) -> dict:
+                           sleep=None, known_order_nos=()) -> dict:
     """KR 시장가 매수 + 접수 불명 처리. **여기서는 다시 내지 않는다**(11-24 저녁 개정).
 
     접수 불명은 브로커 당일 주문조회로 두 번 확인해 있으면 복구하고, 없으면 unknown 그대로 돌려준다.
@@ -175,7 +175,7 @@ def place_buy_with_recheck(kis: Any, token: Any, ticker: str, qty: int, *, sessi
         (sleep or _time.sleep)(w)
         try:
             truth = kis.find_kr_order_truth_by_session(token, ticker=ticker, side="buy", session=session.replace("-", ""),
-                                                       qty=int(qty))
+                                                       qty=int(qty), exclude_order_nos=tuple(known_order_nos or ()))
         except Exception as exc:  # noqa: BLE001
             return {**res, "msg": f"{first}; recheck_failed:{type(exc).__name__}"}
         if truth and truth.get("order_no"):
@@ -445,13 +445,15 @@ def resolve_unknown_order_rows(kis: Any, token: Any, rows: list[dict], *, now: d
     매수 재제출의 단일 소유자인 다음 매수 실행이 쓴다(접수된 주문은 장전에도 주문체결조회에 바로 보인다)."""
     now = _now_kst(now)
     out, notes = [], []
+    known = tuple(str(r.get("order_no")).strip() for r in rows if r.get("kind") == "order" and str(r.get("order_no") or "").strip())
     for o in unresolved_unknown_orders(rows):
         sess = str(o.get("session") or "")
         age = _row_age_sec(o, now)
         aged = buy_min_age_sec is not None and age is not None and age >= buy_min_age_sec
         try:
             truth = kis.find_kr_order_truth_by_session(token, ticker=o["ticker"], side=o["side"],
-                                                       session=sess.replace("-", ""), qty=int(o.get("qty") or 0))
+                                                       session=sess.replace("-", ""), qty=int(o.get("qty") or 0),
+                                                       exclude_order_nos=known)
         except Exception as exc:  # noqa: BLE001
             notes.append(f"{o['ticker']} {o['side']} {sess} unknown 되짚기 실패: {type(exc).__name__}")
             continue
