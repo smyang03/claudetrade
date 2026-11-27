@@ -55,6 +55,56 @@ ISOLATED_STRATEGY_SOURCES = frozenset({
 US_EARNINGS_T1_SOURCE = "us_earnings_t1"
 _US_EARNINGS_T1_LEDGER = __import__("pathlib").Path(__file__).resolve().parent / "data" / "shadow" / "us_earnings_t1_live.jsonl"
 _T1_MANIFEST_CACHE: dict = {"mtime": None, "value": {"open_tickers": frozenset(), "order_nos": frozenset()}}
+_MANIFEST_LAST_GOOD: dict = {}      # 경로 → 직전 **완전 정상** 값(깨진 줄 0) — 파일 읽기 자체가 실패할 때만 쓴다
+_MANIFEST_WARNED: set = set()       # (경로, mtime) — 깨진 줄 경고는 파일이 바뀔 때만 한 번
+_MANIFEST_HEALTH: dict = {}         # 경로 → {"state": ok|partial|unreadable|missing, "bad_lines", "uncertain", "at"}
+_UNCERTAIN_TK = __import__("re").compile(r'"ticker"\s*:\s*"([^"\\]{1,16})"')
+
+
+def _manifest_rows(raw: bytes):
+    """원장 바이트를 줄 단위로 디코드·파싱해 (행, None) 또는 (None, 깨진 줄 텍스트)를 낸다.
+    - 한 줄의 바이트가 깨져도 그 줄만 대체 문자로 읽는다(전에는 read_text가 파일 전체를 실패시켰다 — 원장에 한글 종목명).
+    - 파싱이 안 되는 줄 안에 완전한 행 객체가 있으면 살린다 — 전원 단절로 줄바꿈 없이 끊긴 꼬리에 다음 행이 붙으면
+      그 행(새 OPEN일 수 있다)이 영구히 사라지기 때문이다.
+    - dict가 아닌 행(null·배열·숫자)은 깨진 줄로 센다(전에는 row.get()에서 AttributeError로 동기화까지 죽을 수 있었다)."""
+    import json as _json
+    dec = _json.JSONDecoder()
+    for bline in raw.split(b"\n"):
+        if not bline.strip():
+            continue
+        line = bline.decode("utf-8", "replace").strip()
+        try:
+            obj = _json.loads(line)
+        except ValueError:
+            obj = None
+        else:
+            if isinstance(obj, dict):
+                yield obj, None
+                continue
+            obj = None
+        subs, spans = [], []
+        i = line.find("{", 1)
+        while i != -1:
+            try:
+                sub, end = dec.raw_decode(line, i)
+            except ValueError:
+                i = line.find("{", i + 1)
+                continue
+            if isinstance(sub, dict) and sub.get("kind"):
+                subs.append(sub); spans.append((i, end))
+            i = line.find("{", end)
+        residual, at = [], 0                              # 살린 객체를 뺀 나머지만 '깨진 줄'로 판정한다
+        for a, b in spans:
+            residual.append(line[at:a]); at = b
+        residual.append(line[at:])
+        yield None, " ".join(residual)                    # 끊긴 머리가 먼저, 붙은 꼬리 행이 뒤 — 시간 순서
+        for sub in subs:
+            yield sub, None
+
+
+def lane_manifest_health() -> dict:
+    """레인 원장 manifest 읽기 상태(경로별) — 감시·아침 요약용. state: ok / partial(깨진 줄 있음) / unreadable / missing."""
+    return {k: dict(v) for k, v in _MANIFEST_HEALTH.items()}
 
 
 def us_earnings_t1_manifest(path=None) -> dict:
@@ -63,32 +113,65 @@ def us_earnings_t1_manifest(path=None) -> dict:
     원장 행(tools/us_earnings_t1_live.py가 씀):
       {"kind": "order", "ticker", "order_no", "side": "buy"|"sell", ...}
       {"kind": "position", "ticker", "status": "OPEN"|"CLOSED", ...}  — 같은 티커는 마지막 행이 현재 상태.
-    파일이 없거나 깨지면 빈 집합(로그만) — 귀속 복원이 안 될 뿐 매매를 막지 않는다.
+    11-27 개정 — 전에는 한 줄만 깨져도 그 레인 보호 집합이 통째로 비었다(6개 레인이 이 함수를 공유).
+      · 깨진 줄은 그 줄만 건너뛴다. 단 깨진 줄이 어떤 티커의 **마지막 언급**이고 position 행으로 보이면 그 티커를
+        '불확실 보유'로 보호 목록에 넣는다(깨진 최신 OPEN을 건너뛰면 이전 CLOSED가 살아남아 보호가 풀리므로).
+        도구가 그 티커의 다음 행을 쓰면 자동으로 풀린다 — 영구 보호가 되지 않게 '마지막 언급'일 때만.
+      · 파일 읽기 자체가 실패하면 그 경로의 직전 완전 정상 값을 쓴다(부분 손상 값은 직전 정상으로 저장하지 않는다).
+      · 파일이 없으면 빈 집합(확인된 빈 원장). 상태는 lane_manifest_health()로 본다.
     """
-    import json as _json
+    import time as _time
     p = __import__("pathlib").Path(path) if path else _US_EARNINGS_T1_LEDGER
+    key = str(p)
+    empty = {"open_tickers": frozenset(), "order_nos": frozenset()}
     try:
         mtime = p.stat().st_mtime
     except OSError:
-        return {"open_tickers": frozenset(), "order_nos": frozenset()}
+        _MANIFEST_HEALTH[key] = {"state": "missing", "bad_lines": 0, "uncertain": [], "at": _time.time()}
+        return empty
     if path is None and _T1_MANIFEST_CACHE["mtime"] == mtime:
         return _T1_MANIFEST_CACHE["value"]
+    try:
+        raw = p.read_bytes()
+    except OSError as exc:
+        prev = _MANIFEST_LAST_GOOD.get(key)
+        _MANIFEST_HEALTH[key] = {"state": "unreadable", "bad_lines": 0, "uncertain": [], "at": _time.time()}
+        log.warning(f"[lane manifest] {p.name} 읽기 실패 — {'직전 정상 값 사용' if prev else '직전 정상 값 없음, 빈 집합'}: {exc}")
+        return prev or empty
     status: dict[str, str] = {}
     orders: set[str] = set()
-    try:
-        for line in p.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            row = _json.loads(line)
-            tk = str(row.get("ticker") or "").strip().upper()
-            if row.get("kind") == "position" and tk:
-                status[tk] = str(row.get("status") or "").upper()
-            elif row.get("kind") == "order" and str(row.get("order_no") or "").strip():
-                orders.add(str(row.get("order_no")).strip())
-    except (OSError, ValueError) as exc:
-        log.warning(f"[T1 manifest] 원장 읽기 실패(귀속 복원 생략): {exc}")
-        return {"open_tickers": frozenset(), "order_nos": frozenset()}
-    value = {"open_tickers": frozenset(t for t, s in status.items() if s == "OPEN"), "order_nos": frozenset(orders)}
+    last_seen: dict[str, int] = {}          # 티커 → 마지막으로 언급된 순번(정상 행·깨진 줄 공통)
+    broken: dict[str, int] = {}             # 티커 → position으로 보이는 깨진 줄의 순번
+    bad = 0
+    seq = 0
+    for row, junk in _manifest_rows(raw):
+        seq += 1
+        if junk is not None:
+            bad += 1
+            looks_pos = '"position"' in junk
+            for t in _UNCERTAIN_TK.findall(junk):
+                t = t.strip().upper()
+                last_seen[t] = seq
+                if looks_pos:
+                    broken[t] = seq
+            continue
+        tk = str(row.get("ticker") or "").strip().upper()
+        if tk:
+            last_seen[tk] = seq
+        if row.get("kind") == "position" and tk:
+            status[tk] = str(row.get("status") or "").upper()
+        elif row.get("kind") == "order" and str(row.get("order_no") or "").strip():
+            orders.add(str(row.get("order_no")).strip())
+    uncertain = sorted(t for t, s in broken.items() if last_seen.get(t) == s)
+    open_t = {t for t, s in status.items() if s == "OPEN"} | set(uncertain)
+    value = {"open_tickers": frozenset(open_t), "order_nos": frozenset(orders)}
+    _MANIFEST_HEALTH[key] = {"state": "partial" if bad else "ok", "bad_lines": bad, "uncertain": uncertain, "at": _time.time()}
+    if bad:
+        if (key, mtime) not in _MANIFEST_WARNED:
+            _MANIFEST_WARNED.add((key, mtime))
+            log.warning(f"[lane manifest] {p.name} 깨진 줄 {bad}개 건너뜀 — 불확실 보유로 보호 {uncertain or '없음'}")
+    else:
+        _MANIFEST_LAST_GOOD[key] = value
     if path is None:
         _T1_MANIFEST_CACHE.update(mtime=mtime, value=value)
     return value
