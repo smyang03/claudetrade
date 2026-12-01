@@ -63,6 +63,14 @@ def account_total_krw(kr: dict, us: dict) -> float:
     return float(us.get("kis_total_asset_krw") or 0)
 
 
+def kr_settled_cash(kr: dict) -> float:
+    """KR 현금 표시(12-01) — 예수금(cash)은 결제 전 매수 대금을 빼지 않아 부풀려 보인다(11-26: 60.8만 vs 결제 기준 24.8만).
+    레인 도구 safe_cash_krw와 같이 예수금·주문가능·D+1·D+2 중 있는 값의 최솟값."""
+    vals = [float(kr[k]) for k in ("cash", "orderable_cash", "d1_settlement_krw", "d2_settlement_krw")
+            if kr.get(k) not in (None, "")]
+    return max(0.0, min(vals)) if vals else 0.0
+
+
 def account_lines() -> list[str]:
     try:
         s = json.loads((ROOT / "state" / "live_broker_truth_snapshot.json").read_text(encoding="utf-8"))
@@ -70,7 +78,7 @@ def account_lines() -> list[str]:
         return ["계좌: 스냅샷 없음"]
     us = s["markets"]["US"].get("account_summary", {})
     kr = s["markets"]["KR"].get("account_summary", {})
-    lines = [f"계좌 총 {account_total_krw(kr, us) / 1e4:,.1f}만 · KR현금 {float(kr.get('cash') or 0) / 1e4:,.1f}만"
+    lines = [f"계좌 총 {account_total_krw(kr, us) / 1e4:,.1f}만 · KR현금(결제 기준) {kr_settled_cash(kr) / 1e4:,.1f}만"
              f" · US현금 ${float(us.get('cash') or 0):,.0f}"]
     for m in ("KR", "US"):
         for x in s["markets"][m].get("positions", []):

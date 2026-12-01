@@ -22909,6 +22909,13 @@ class TradingBot(MarketUtilsMixin, StateMixin):
                 else:
                     value = _num(summary.get("orderable_cash") or summary.get("cash"))
                     _add_candidate(value, "orderable_cash" if _num(summary.get("orderable_cash")) > 0 else "cash_fallback", False)
+                    # 12-01: KIS 국내 잔고의 orderable_cash·cash는 결제 전 매수 대금을 빼지 않은 예수금이다(11-26 실측:
+                    # 표시 607,521 vs D+1·D+2 247,508). 레인 도구(safe_cash_krw)처럼 결제 기준 D+1·D+2도 후보에 넣어
+                    # 최솟값을 쓴다. 0이면 0을 그대로 후보로 둔다(_add_candidate는 0 이하를 버리므로 직접 넣는다).
+                    for settle_key in ("d1_settlement_krw", "d2_settlement_krw"):
+                        if settle_key in summary:
+                            settle = _num(summary.get(settle_key))
+                            candidates.append({"amount_krw": max(0.0, settle), "source": settle_key, "nets_open_orders": False})
         if not candidates:
             return {"amount_krw": 0.0, "source": "missing", "nets_open_orders": False}
         min_amount = min(float(row.get("amount_krw") or 0.0) for row in candidates)
