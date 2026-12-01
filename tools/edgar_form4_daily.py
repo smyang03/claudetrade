@@ -53,6 +53,17 @@ def _qtr(d: date) -> str:
     return f"{d.year}/QTR{(d.month - 1) // 3 + 1}"
 
 
+def sec_closed(d: date) -> bool:
+    """휴무일(NYSE 휴장 — 저장소 달력 us_insider_cluster_shadow.NYSE_HOLIDAYS, 특별 휴무 포함 — 또는 미 연방공휴일 —
+    pandas USFederalHolidayCalendar). 이런 날은 일일 인덱스가 없다.
+    SEC는 없는 인덱스에 404가 아니라 403을 준다: 2026-05-25(메모리얼데이)에서 09-11경부터 매일 멈춘 원인(12-02)."""
+    from us_insider_cluster_shadow import NYSE_HOLIDAYS
+    if d.isoformat() in NYSE_HOLIDAYS:
+        return True
+    from pandas.tseries.holiday import USFederalHolidayCalendar
+    return any(h.date() == d for h in USFederalHolidayCalendar().holidays(d.isoformat(), d.isoformat()))
+
+
 def form4_filings(day: date, ciks: dict[str, str]) -> list[tuple[str, str]]:
     """(cik, path) — 해당 일 인덱스의 Form 4(정정 4/A 제외) 중 우리 유니버스."""
     url = f"https://www.sec.gov/Archives/edgar/daily-index/{_qtr(day)}/form.{day.strftime('%Y%m%d')}.idx"
@@ -62,6 +73,8 @@ def form4_filings(day: date, ciks: dict[str, str]) -> list[tuple[str, str]]:
         msg = str(exc)
         if "404" in msg:
             return []   # 휴장·미게시
+        if "403" in msg and sec_closed(day):
+            return []   # SEC 휴무일 — 평일 403(UA 차단 등)은 그대로 올려 멈추고 알린다
         raise
     out = []
     for line in txt.splitlines():
@@ -130,7 +143,7 @@ def main() -> int:
                 r = json.loads(line); seen.add((r["accession"], r["trans_date"], r["owner"], r["shares"]))
             except (ValueError, KeyError):
                 continue
-    n_days = 0; n_new = 0
+    n_days = 0; n_new = 0; index_fail = None
     OUT.parent.mkdir(parents=True, exist_ok=True)
     with OUT.open("a", encoding="utf-8") as fh:
         d = d0
@@ -143,7 +156,7 @@ def main() -> int:
             try:
                 filings = form4_filings(d, ciks)
             except Exception as exc:  # noqa: BLE001
-                print(f"[FORM4D] {key} 인덱스 실패 {exc}"); break
+                print(f"[FORM4D] {key} 인덱스 실패 {exc}"); index_fail = f"{key} {exc}"; break
             time.sleep(SLEEP)
             n_f = 0
             for cik, path in filings:
@@ -167,6 +180,12 @@ def main() -> int:
             print(f"[FORM4D] {key} Form4 {len(filings)}건 → 매수 행 {n_f}")
             d += timedelta(days=1)
     print(f"[FORM4D] 완료 — 일 {n_days} · 신규 {n_new}행 · 원장 {len(seen)}")
+    if index_fail:
+        # 12-02: 전에는 rc 0으로 조용히 멈춰 6개월을 몰랐다 — 알림 + rc 1(event_ledgers 실패로 아침 요약에 뜬다)
+        from live_lane_common import notify
+        notify(f"⚠️ US Form 4 일별 수집 정지: {index_fail}\n휴무일 아님 — SEC 차단(User-Agent) 등 확인 필요. 다음 실행에서 같은 날짜부터 재시도.",
+               tag="form4")
+        return 1
     return 0
 
 

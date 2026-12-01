@@ -1,0 +1,83 @@
+# -*- coding: utf-8 -*-
+"""edgar_form4_daily SEC 403 처리 (12-02): SEC 휴무일 인덱스는 404가 아니라 403 → 휴무일만 건너뛰고,
+평일 403은 멈추고 알림 + rc 1 (2026-05-25 메모리얼데이에서 09-11경부터 매일 조용히 멈춰 있었다)."""
+from __future__ import annotations
+
+import json
+import sys
+import urllib.error
+from datetime import date
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tools"))
+
+import edgar_form4_daily as F  # noqa: E402
+import live_lane_common  # noqa: E402
+
+
+def _http_err(code: int):
+    return urllib.error.HTTPError("https://www.sec.gov/x", code, f"HTTP Error {code}", None, None)
+
+
+# ---------------------------------------------------------------- Form 4
+def test_sec_closed_federal_holidays():
+    assert F.sec_closed(date(2026, 5, 25))      # 메모리얼데이
+    assert F.sec_closed(date(2026, 11, 11))     # 재향군인의 날(NYSE 개장·SEC 휴무)
+    assert F.sec_closed(date(2026, 10, 12))     # 콜럼버스데이
+    assert F.sec_closed(date(2025, 1, 9))       # 특별 휴무
+    assert not F.sec_closed(date(2026, 5, 26))
+    assert not F.sec_closed(date(2026, 11, 27))  # 추수감사절 다음날 — SEC 개장
+
+
+def test_form4_filings_403_holiday_skips_weekday_raises(monkeypatch):
+    def boom(url, timeout=60.0):
+        raise _http_err(403)
+    monkeypatch.setattr(F, "_get", boom)
+    assert F.form4_filings(date(2026, 5, 25), {}) == []
+    with pytest.raises(urllib.error.HTTPError):
+        F.form4_filings(date(2026, 5, 26), {})
+
+
+def test_form4_filings_404_any_day_skips(monkeypatch):
+    def boom(url, timeout=60.0):
+        raise _http_err(404)
+    monkeypatch.setattr(F, "_get", boom)
+    assert F.form4_filings(date(2026, 5, 26), {}) == []
+
+
+def _run_main(monkeypatch, tmp_path, get, frm, to):
+    monkeypatch.setattr(F, "STATE", tmp_path / "state.json")
+    monkeypatch.setattr(F, "OUT", tmp_path / "ledger.jsonl")
+    monkeypatch.setattr(F, "SLEEP", 0)
+    monkeypatch.setattr(F, "cik_map", lambda: {})
+    monkeypatch.setattr(F, "_get", get)
+    sent = []
+    monkeypatch.setattr(live_lane_common, "notify", lambda text, tag="lane": sent.append(text) or True)
+    monkeypatch.setattr(sys, "argv", ["x", "--from", frm, "--to", to])
+    rc = F.main()
+    st = json.loads((tmp_path / "state.json").read_text(encoding="utf-8")) if (tmp_path / "state.json").exists() else {}
+    return rc, st.get("days_done", []), sent
+
+
+def test_main_passes_holiday_and_continues(monkeypatch, tmp_path):
+    def get(url, timeout=60.0):
+        if "20260525" in url:
+            raise _http_err(403)
+        return b"Form Type   Company Name   CIK   Date Filed   File Name\n"
+    rc, done, sent = _run_main(monkeypatch, tmp_path, get, "2026-05-22", "2026-05-27")
+    assert rc == 0 and sent == []
+    assert done == ["2026-05-22", "2026-05-25", "2026-05-26", "2026-05-27"]
+
+
+def test_main_weekday_403_stops_and_alerts(monkeypatch, tmp_path):
+    def get(url, timeout=60.0):
+        if "20260526" in url:
+            raise _http_err(403)
+        return b""
+    rc, done, sent = _run_main(monkeypatch, tmp_path, get, "2026-05-22", "2026-05-27")
+    assert rc == 1 and len(sent) == 1 and "2026-05-26" in sent[0]
+    assert done == ["2026-05-22", "2026-05-25"]   # 05-26부터 다음 실행 재시도
