@@ -173,6 +173,9 @@ def _kis():
     return kis_api, kis_api.get_access_token(market="KR")
 
 
+NON_MARKET_METHODS = frozenset({"tender", "gift", "offmarket"})   # buyback_shadow.kr_aq_method — unknown은 거르지 않는다
+
+
 def plan_buys(sigs: list[dict], cfg: dict, open_pos: dict, held: set, cash: float,
               realized: float) -> tuple[list[dict], list[str]]:
     """순수 함수 — 주문 계획과 건너뛴 사유."""
@@ -183,6 +186,10 @@ def plan_buys(sigs: list[dict], cfg: dict, open_pos: dict, held: set, cash: floa
     plans: list[dict] = []
     for s in sorted(sigs, key=lambda r: -float(r.get("dvol20_D") or 0)):
         tk = str(s["stock_code"]).strip()
+        meth = s.get("aq_method") or "unknown"
+        if meth in NON_MARKET_METHODS:
+            # 11-27 운영자 승인: 장내 매수가 아닌 취득은 레인 메커니즘(회사의 장내 매수 수요) 밖 — 슬롯을 쓰기 전에 거른다.
+            notes.append(f"{tk}: 비장내 취득({meth}: {str(s.get('aq_mth') or '')[:30]})"); continue
         if room <= 0:
             notes.append(f"{tk}: 슬롯 가득"); continue
         if tk in held or tk in open_pos:
@@ -232,6 +239,17 @@ def _buy_gates(dry: bool) -> tuple[int | None, dict]:
     return None, cfg
 
 
+# 12-01: 일시 사유 건너뜀은 '처리 완료'가 아니다 — 같은 날 장전 창 안의 다음 실행이 다시 판단한다.
+# 11-25 01:10 재부팅 보충 실행이 남긴 late_run이 08:40 정상 실행의 제일기획 매수를 막았다(logs/canary/buy.log).
+# 재평가해도 이중 매수는 없다: 건너뜀은 주문을 내지 않았다는 기록이고, 주문·예약·접수 불명은 아래에서 그대로 센다.
+# 장전 창 밖 실행은 kr_order_window가 주문을 막고 late_run만 다시 쓴다(추격 매수 없음).
+TRANSIENT_SKIP_PREFIXES = ("late_run", "주문가능현금 부족", "슬롯 가득")
+
+
+def is_transient_skip(reason) -> bool:
+    return str(reason or "").strip().startswith(TRANSIENT_SKIP_PREFIXES)
+
+
 def handled_tickers(rows: list[dict], session: str) -> set[str]:
     """그 세션에 이미 처리한 종목 — 매수 주문 행·종목 건너뜀 행·살아 있거나 접수된 예약 매수. 재실행·아침 실행이 같은 종목을 또 내지 않게."""
     out = set()
@@ -244,7 +262,8 @@ def handled_tickers(rows: list[dict], session: str) -> set[str]:
         k = r.get("kind")
         if ((k == "order" and r.get("side") == "buy" and r.get("session") == session
              and not (r.get("state") == "unknown" and not r.get("order_no") and r.get("at") in gone))
-                or (k == "skip" and r.get("session") == session and r.get("ticker"))
+                or (k == "skip" and r.get("session") == session and r.get("ticker")
+                    and not is_transient_skip(r.get("reason")))
                 or (k == "resv_buy" and r.get("target_session") == session and r.get("state") in ("ok", "unknown")
                     and r.get("at") not in void)):
             out.add(str(r.get("ticker")))
@@ -410,7 +429,18 @@ def cmd_buy(dry: bool) -> int:
     for n in notes:
         print("  건너뜀", n)
     if not dry:                                        # 건너뜀도 원장에 남긴다(11-17) — 수율 점검이 '안 돈 것'과 '계약대로 건너뛴 것'을 가른다
-        _append(skip_rows(notes, {str(s["stock_code"]).strip() for s in sigs}, today.isoformat()))
+        new_skips = skip_rows(notes, {str(s["stock_code"]).strip() for s in sigs}, today.isoformat())
+        # 12-01: 현금 부족 건너뜀은 그날 종목당 한 번 알린다 — 16:30 수율 점검은 이를 '계약대로 건너뜀'으로 보고 넘어가서
+        # 운영자가 놓친 신호를 몰랐다. 같은 날 다음 실행(08:50)이 같은 사유로 또 건너뛰어도 다시 알리지 않는다.
+        cash_before = {str(r.get("ticker")) for r in rows if r.get("kind") == "skip" and r.get("session") == today.isoformat()
+                       and str(r.get("reason") or "").startswith("주문가능현금 부족")}
+        cash_new = [r for r in new_skips if r.get("ticker") and str(r.get("reason") or "").startswith("주문가능현금 부족")
+                    and str(r["ticker"]) not in cash_before]
+        _append(new_skips)
+        if cash_new:
+            notify(f"⚠️ 캐너리 현금 부족으로 신호 {len(cash_new)}건 건너뜀 {today}\n"
+                   + "\n".join(f"{r['ticker']} — {r['reason'][:70]}" for r in cash_new[:6])
+                   + "\n(최소 주문 10만원 미만이라 줄여서도 못 삼. 같은 날 장전 창 안 다음 실행이 다시 판단)", "canary")
     win_ok, win_msg = kr_order_window("open_auction")
     if plans and not dry and not win_ok:
         _append([{"kind": "skip", "session": today.isoformat(), "ticker": p["ticker"], "reason": "late_run",

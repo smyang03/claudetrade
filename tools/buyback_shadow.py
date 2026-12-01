@@ -476,7 +476,29 @@ def kr_bb_fields(corp_code: str, rcept_no: str, rcept_dt: str, today: date) -> D
                 it, via = items[rc], "followup"
                 break
     return {"bb_shares": _numv(it.get("aqpln_stk_ostk")) if it else None, "fields_via": via,
+            "aq_mth": (str(it.get("aq_mth") or "").strip() or None) if it else None,
             "ds005_status": d.get("status"), "ds005_n": len(items), "found": it is not None}
+
+
+def kr_aq_method(m) -> str:
+    """DS005 취득방법(aq_mth) 자유 문구 → market / tender / gift / offmarket / unknown (11-27).
+    레인의 수익원은 회사의 장내 매수 수요다. 공개매수(가격이 공개매수가로 고정)·증여(현금 매수 없음)·장외/시간외 대량매매
+    (특정 상대와 거래)는 그 메커니즘 밖이다. Y1 과거 172건 중 이런 9건은 5세션 초과가 대부분 음수였다(표본 작음 — 구조 근거).
+    '장내'가 들어 있으면 장외가 함께 적혀도 market으로 본다(혼합 취득). 빈 값·모르는 문구는 unknown(거르지 않는다)."""
+    s = str(m or "").replace(" ", "")
+    if not s or s == "-":
+        return "unknown"
+    if "공개매수" in s:
+        return "tender"
+    if "증여" in s or "무상" in s:
+        return "gift"
+    if "장내" in s or "시장을통한" in s or "시장내" in s or "시장에서" in s:
+        return "market"
+    if "장외" in s or "시간외대량" in s or "블록" in s:
+        return "offmarket"
+    if "직접취득" in s or "직접매수" in s:
+        return "market"
+    return "unknown"
 
 
 def kr_shares_out(corp_code: str, year: str) -> Optional[float]:
@@ -566,16 +588,18 @@ def kr_build_row(raw: dict, old: Optional[dict], bk: Optional[Book], now: dateti
     bb = (old or {}).get("bb_shares")
     via = (old or {}).get("fields_via")
     found = bool((old or {}).get("bb_found"))
+    aqm = (old or {}).get("aq_mth")
     if not found:
         f = kr_bb_fields(raw["corp_code"], rc, rdt, today)
         bb, via, found = f["bb_shares"], f["fields_via"], f["found"]
+        aqm = f.get("aq_mth")
         row["ds005_status"] = f["ds005_status"]
     yr = share_year(rdt)
     so = (old or {}).get("shares_out")
     if so is None and (old or {}).get("shares_year") != yr:
         so = kr_shares_out(raw["corp_code"], yr)
     row.update({"bb_shares": bb, "bb_found": found, "fields_via": via, "shares_out": so, "shares_year": yr,
-                "ratio": (bb / so) if (bb and so) else None})
+                "ratio": (bb / so) if (bb and so) else None, "aq_mth": aqm, "aq_method": kr_aq_method(aqm)})
     fields_pending = not found                       # DS005 에 아직 없음(지연) → 다음 실행에서 재조회
     if fields_pending:
         reasons.append("fields_pending(ds005)")
@@ -981,7 +1005,9 @@ def now_et() -> datetime:
 
 
 # ------------------------------------------------------------------ SEC (≤ 4 req/s, 저장소 UA, 429/403 백오프)
-UA = "claudetrade research smyang03@gmail.com"  # research_us_events_20260930.py 90행 — 저장소 기존 SEC UA
+sys.path.insert(0, str(ROOT / "tools"))
+from sec_ua import sec_user_agent  # noqa: E402
+UA = sec_user_agent()              # 12-01: 연락처는 환경변수 SEC_USER_AGENT(.env.live)
 SEC_RATE = 3.5
 SEC_BACKOFF = 60.0
 _SEC_LAST = [0.0]
