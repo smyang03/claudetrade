@@ -31,7 +31,8 @@ def test_broken_middle_line_keeps_other_rows(tmp_path):
 
 def test_bad_utf8_bytes_do_not_empty_the_file(tmp_path):
     """read_text는 깨진 바이트 하나로 파일 전체가 실패했다(원장에 한글 종목명)."""
-    line = J({"kind": "position", "ticker": "EEE", "status": "OPEN"})[:-1] + b', "n": "\xed\x95"}'
+    half_hangul = bytes([0xED, 0x95])                                  # UTF-8 한글 3바이트 중 2바이트만(의도적 깨짐)
+    line = J({"kind": "position", "ticker": "EEE", "status": "OPEN"})[:-1] + b', "n": "' + half_hangul + b'"}'
     m = R.us_earnings_t1_manifest(_led(tmp_path, "b.jsonl", [POS("AAA", "OPEN"), line]))
     assert m["open_tickers"] == {"AAA", "EEE"}
 
