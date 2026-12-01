@@ -7,7 +7,9 @@ from pathlib import Path
 import pandas as pd
 TAGS = ["Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax", "SalesRevenueNet", "RevenuesNetOfInterestExpense",
         "RevenueFromContractWithCustomerIncludingAssessedTax", "SalesRevenueGoodsNet", "TotalRevenuesAndOtherIncome"]
-UA = {"User-Agent": "claudetrade research smyang03@gmail.com", "Accept-Encoding": "gzip, deflate"}
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from sec_ua import sec_user_agent  # noqa: E402
+UA = {"User-Agent": sec_user_agent(), "Accept-Encoding": "gzip, deflate"}   # 12-01: 연락처는 SEC_USER_AGENT(.env.live)
 match, out = Path(sys.argv[1]), Path(sys.argv[2]); limit = int(sys.argv[3]) if len(sys.argv) > 3 else None
 m = pd.read_csv(match); ciks = sorted(int(c) for c in m.loc[m.status == "matched", "cik"].dropna().astype(int).unique())
 if limit: ciks = ciks[:limit]

@@ -23,7 +23,9 @@ US_DIR = ROOT / "data" / "price" / "us"
 CACHE = ROOT / "data" / "analysis" / "edgar_form345"
 OUT = ROOT / "data" / "shadow" / "us_insider_ledger.jsonl"
 STATE = CACHE / "daily_state.json"
-UA = "claudetrade research smyang03@gmail.com"
+sys.path.insert(0, str(ROOT / "tools"))
+from sec_ua import sec_user_agent  # noqa: E402
+UA = sec_user_agent()              # 12-01: 연락처는 환경변수 SEC_USER_AGENT(.env.live)
 SLEEP = 0.13
 
 

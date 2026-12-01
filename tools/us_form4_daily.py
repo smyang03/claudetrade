@@ -42,7 +42,9 @@ from typing import Dict, List, Optional, Tuple
 
 ROOT = Path(__file__).resolve().parents[1]
 DB_PATH = ROOT / "data" / "insider" / "form4.db"
-UA = "claudetrade research smyang03@gmail.com"  # 저장소 기존 SEC 접근 UA(edgar_form4_*, T3, K1)
+sys.path.insert(0, str(ROOT / "tools"))
+from sec_ua import sec_user_agent  # noqa: E402
+UA = sec_user_agent()              # 12-01: 연락처는 환경변수 SEC_USER_AGENT(.env.live)
 MIN_INTERVAL = 0.25  # ≤ 4 req/s
 BASE = "https://www.sec.gov/Archives/"
 FORMS = ("4", "4/A")

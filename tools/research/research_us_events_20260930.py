@@ -87,7 +87,9 @@ JEV = ROOT / "data/analysis/jev_8k_events_20260929"
 OUT.mkdir(parents=True, exist_ok=True)
 (OUT / "fts").mkdir(exist_ok=True)
 (OUT / "docs").mkdir(exist_ok=True)
-UA = "claudetrade research smyang03@gmail.com"  # 저장소 기존 SEC UA(k1/T3)
+sys.path.insert(0, str(ROOT / "tools"))
+from sec_ua import sec_user_agent  # noqa: E402
+UA = sec_user_agent()              # 12-01: 연락처는 환경변수 SEC_USER_AGENT(.env.live)
 COST = 0.005
 IS_END = 2019
 RATE = float(os.environ.get("EV_RATE", "3.5"))

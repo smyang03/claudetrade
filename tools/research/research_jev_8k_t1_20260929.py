@@ -72,7 +72,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools" / "research"))
 OUT = ROOT / "data" / "analysis" / "jev_8k_t1_20260929"
 SUB = OUT / "submissions"; DOCS = OUT / "docs"; IDX = OUT / "index"
-UA = {"User-Agent": "claudetrade research smyang03@gmail.com", "Accept-Encoding": "gzip, deflate"}
+sys.path.insert(0, str(ROOT / "tools"))
+from sec_ua import sec_user_agent  # noqa: E402
+UA = {"User-Agent": sec_user_agent(), "Accept-Encoding": "gzip, deflate"}   # 12-01: 연락처는 SEC_USER_AGENT(.env.live)
 JURL = "https://api.typesafe.ai/v1/systemone"
 FEE = 0.0044
 _lock = threading.Lock(); _last = [0.0]

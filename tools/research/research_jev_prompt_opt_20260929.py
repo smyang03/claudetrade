@@ -64,7 +64,9 @@ T2 = ROOT / "data" / "analysis" / "model_T2_dart_20260927"
 URL = "https://api.typesafe.ai/v1/systemone"
 PRICE = 42e-9
 BUDGET = 2.5
-UA = {"User-Agent": "claudetrade research smyang03@gmail.com", "Accept-Encoding": "gzip, deflate"}
+sys.path.insert(0, str(ROOT / "tools"))
+from sec_ua import sec_user_agent  # noqa: E402
+UA = {"User-Agent": sec_user_agent(), "Accept-Encoding": "gzip, deflate"}   # 12-01: 연락처는 SEC_USER_AGENT(.env.live)
 _lock = threading.Lock(); _last = [0.0]; _spent = [0.0]
 
 

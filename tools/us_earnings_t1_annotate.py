@@ -50,7 +50,9 @@ ANN = ROOT / "data" / "shadow" / "us_earnings_t1_annotations.jsonl"
 CACHE = ROOT / "data" / "cache" / "sec_t1_annotate"
 TICKERS = ROOT / "data" / "cache" / "sec_company_tickers.json"   # us_news_collector와 같은 원본·같은 7일 규칙
 ENV_LIVE = ROOT / ".env.live"
-UA = {"User-Agent": "claudetrade research smyang03@gmail.com", "Accept-Encoding": "gzip, deflate"}
+sys.path.insert(0, str(ROOT / "tools"))
+from sec_ua import sec_user_agent  # noqa: E402
+UA = {"User-Agent": sec_user_agent(), "Accept-Encoding": "gzip, deflate"}   # 12-01: 연락처는 SEC_USER_AGENT(.env.live)
 JURL = "https://api.typesafe.ai/v1/systemone"
 VERSION = "t1_annotate_v1"
 TICKER_MAX_AGE = 7 * 24 * 3600

@@ -73,7 +73,9 @@ IDX = OUT / "idx"
 HDR = OUT / "hdr"
 PX = OUT / "prices"
 T3 = ROOT / "data" / "analysis" / "model_T3_form4_20260927"
-UA = "claudetrade research smyang03@gmail.com"  # 저장소 기존 SEC 접근 정책용 UA 재사용(T3)
+sys.path.insert(0, str(ROOT / "tools"))
+from sec_ua import sec_user_agent  # noqa: E402
+UA = sec_user_agent()              # 12-01: 연락처는 환경변수 SEC_USER_AGENT(.env.live)
 FORMS = ["SCHEDULE 13D/A", "SCHEDULE 13G/A", "SCHEDULE 13D", "SCHEDULE 13G",
          "SC 13D/A", "SC 13G/A", "SC 13D", "SC 13G"]
 FNORM = {"SCHEDULE 13D/A": "DA", "SC 13D/A": "DA", "SCHEDULE 13D": "D", "SC 13D": "D",

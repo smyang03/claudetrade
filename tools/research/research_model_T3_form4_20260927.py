@@ -109,7 +109,9 @@ ZDIR = OUT / "zips"
 TDIR = OUT / "trans"
 PX = OUT / "prices"
 OLD_CACHE = ROOT / "data" / "analysis" / "edgar_form345"
-UA = "claudetrade research smyang03@gmail.com"  # SEC 접근 정책용 User-Agent
+sys.path.insert(0, str(ROOT / "tools"))
+from sec_ua import sec_user_agent  # noqa: E402
+UA = sec_user_agent()              # 12-01: 연락처는 환경변수 SEC_USER_AGENT(.env.live)
 INDEX = "https://www.sec.gov/data-research/sec-markets-data/insider-transactions-data-sets"
 START, END = "2007-01-01", "2026-09-27"
 COST = 0.005

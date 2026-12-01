@@ -105,7 +105,9 @@ CACHE = OUT / "cache"; PDOC = OUT / "prior_docs"
 URL = "https://api.typesafe.ai/v1/systemone"
 MODEL = "jev-1.13.0"
 PRICE = 42e-9; BUDGET = 4.5; FEE = 0.0044
-UA = {"User-Agent": "claudetrade research smyang03@gmail.com", "Accept-Encoding": "gzip, deflate"}
+sys.path.insert(0, str(ROOT / "tools"))
+from sec_ua import sec_user_agent  # noqa: E402
+UA = {"User-Agent": sec_user_agent(), "Accept-Encoding": "gzip, deflate"}   # 12-01: 연락처는 SEC_USER_AGENT(.env.live)
 _slock = threading.Lock(); _slast = [0.0]
 _blk = threading.Lock(); _spent = [0.0]
 
