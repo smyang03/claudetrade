@@ -153,8 +153,10 @@ def parse_plan(text: str) -> dict:
 def plans(key: str, max_n: int | None) -> int:
     from runtime.kr_event_lane import dart_document_text
     st = _state(); done = set(st.get("plans_done", []))
-    end = date.today(); start = end - timedelta(days=365)
-    n_rows = 0; n_calls = 0
+    end = date.today()
+    start = plans_scan_start(st, end)
+    print(f"[INSIDER] 거래계획 조회 범위 {start} ~ {end}")
+    n_rows = 0; n_calls = 0; failed = False
     with OUT_PLAN.open("a", encoding="utf-8") as fh:
         w0 = start
         while w0 < end:
@@ -166,7 +168,7 @@ def plans(key: str, max_n: int | None) -> int:
                 try:
                     d = json.loads(_get(f"https://opendart.fss.or.kr/api/list.json?{q}")); n_calls += 1
                 except Exception as exc:  # noqa: BLE001
-                    print(f"[INSIDER] 목록 실패 {w0}~{w1} p{page} {exc}"); time.sleep(2.0); break
+                    print(f"[INSIDER] 목록 실패 {w0}~{w1} p{page} {exc}"); failed = True; time.sleep(2.0); break
                 if d.get("status") == "020":
                     print("[INSIDER] DART 일일 한도 초과 — 중단"); return n_rows
                 for r in d.get("list", []) or []:
@@ -189,8 +191,28 @@ def plans(key: str, max_n: int | None) -> int:
                 page += 1; time.sleep(SLEEP)
             st["plans_done"] = sorted(done); _save_state(st); fh.flush()
             w0 = w1 + timedelta(days=1)
+    if not failed and (max_n is None or n_calls < max_n):
+        st["plans_scanned_through"] = end.isoformat(); _save_state(st)      # 끝까지 훑은 날만 앞으로 민다(실패·상한이면 다음에 다시)
     print(f"[INSIDER] 거래계획 완료 — 호출 {n_calls} · 행 {n_rows}")
     return n_rows
+
+
+PLANS_OVERLAP_DAYS = 7        # 늦게 색인되는 공시를 위해 마지막으로 끝까지 훑은 날보다 이만큼 앞에서 다시 시작
+PLANS_FULL_WEEKDAY = 0        # 월요일은 365일 전체를 다시 훑는다(안전망)
+
+
+def plans_scan_start(st: dict, today: date) -> date:
+    """거래계획 목록 조회 시작일(12-01). 그전에는 매일 365일 전체를 다시 훑어 하루 약 390회 호출(새 행은 0~11개)이었고,
+    DART 응답이 1.5배만 느려져도 event_ledgers 단계 제한(900초)에 닿았다. 이미 본 공시(plans_done)는 지금도 건너뛰므로
+    조회 범위만 줄인다. 상태가 없거나·잘못됐거나·월요일이면 365일 전체."""
+    full = today - timedelta(days=365)
+    if today.weekday() == PLANS_FULL_WEEKDAY:
+        return full
+    try:
+        last = date.fromisoformat(str(st.get("plans_scanned_through") or ""))
+    except ValueError:
+        return full
+    return max(full, min(today, last) - timedelta(days=PLANS_OVERLAP_DAYS))
 
 
 def main() -> int:
