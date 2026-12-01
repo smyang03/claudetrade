@@ -40334,9 +40334,15 @@ class TradingBot(MarketUtilsMixin, StateMixin):
             except Exception:
                 log.exception("[KR Tier2 sector_play] loop error")
         # ── Tier 2 섹터 플레이 ──────────────────────────────────────────────
+        # 12-02: 'cash:'는 내부 리스크 장부 값(결제 전 예수금 기반)이라 실제 쓸 수 있는 돈보다 크게 보였다 —
+        # 브로커 주문가능 현금(KR은 D+1·D+2 결제 기준 최솟값, 캐시된 스냅샷만 읽음·브로커 호출 없음)을 함께 표시한다.
+        try:
+            _settled_txt = f"{float(self._broker_orderable_cash_info_krw(market).get('amount_krw') or 0.0):,.0f}"
+        except Exception:
+            _settled_txt = "n/a"
         log.info(
             f"[{market} 사이클 완료] 포지션:{self._position_count_by_market(market)}개 | "
-            f"cash:{self.risk.cash:,.0f} KRW"
+            f"cash:{self.risk.cash:,.0f} KRW | 주문가능(결제 기준):{_settled_txt} KRW"
         )
         self._write_live_status(market)
         self._maybe_push_dashboard()  # 포지션/P&L 변화 있으면 텔레그램 전송
