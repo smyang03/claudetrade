@@ -105,3 +105,27 @@ def test_buy_unknown_alerts_rc3(monkeypatch, _env, tmp_path):
     assert _env and "ALKT" in _env[0]
     rows = _rows()
     assert any(r["kind"] == "position" and r["ticker"] == "ALKT" and r["status"] == "OPEN" for r in rows)   # 불명도 OPEN 보호 유지
+
+def test_sessions_between_raises_on_empty_or_stale_iwm(monkeypatch):
+    """12-01: 빈·낡은 IWM 결과를 조용히 세면 만기를 '아직 아님'으로 잘못 봐 매도를 건너뛴다."""
+    import types
+    import pandas as pd
+    fake = types.SimpleNamespace(download=lambda *a, **k: pd.DataFrame())
+    monkeypatch.setitem(sys.modules, "yfinance", fake)
+    with pytest.raises(RuntimeError):
+        t1._sessions_between("2026-10-30", datetime(2026, 11, 30).date())
+    stale = pd.DataFrame({"Close": [1.0, 1.0]}, index=pd.to_datetime(["2026-11-02", "2026-11-03"]))
+    fake.download = lambda *a, **k: stale
+    with pytest.raises(RuntimeError):
+        t1._sessions_between("2026-10-30", datetime(2026, 11, 30).date())
+    ok = pd.DataFrame({"Close": [1.0] * 3}, index=pd.to_datetime(["2026-11-25", "2026-11-26", "2026-11-27"]))
+    fake.download = lambda *a, **k: ok
+    assert t1._sessions_between("2026-11-24", datetime(2026, 11, 30).date()) == 4
+
+
+def test_sell_alerts_rc3_when_session_count_fails(monkeypatch, _env):
+    _due(monkeypatch, K())
+    monkeypatch.setattr(t1, "_sessions_between", lambda d0, d1: (_ for _ in ()).throw(RuntimeError("IWM 거래일 조회 실패")))
+    monkeypatch.setattr(t1, "place_safely", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("주문 금지")))
+    assert t1.cmd_sell(False) == 3
+    assert _env and "만기 판정 실패" in _env[0]

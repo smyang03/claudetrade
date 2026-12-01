@@ -25,7 +25,7 @@ import json
 import math
 import os
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -220,6 +220,11 @@ def _sessions_between(d0: str, d1) -> int:
     import yfinance as yf
     iwm = yf.download("IWM", start=d0, progress=False, auto_adjust=True)
     days = [x.date() for x in iwm.index]
+    # 12-01: 빈 결과·낡은 결과를 조용히 세면 만기를 '아직 아님'으로 잘못 보고 매도를 건너뛴다(알림 없음).
+    # 마지막 거래일이 d1보다 7일 넘게 이르면 조회 실패로 본다 — 호출자가 알리고 rc 3으로 끝낸다.
+    d1_date = d1 if isinstance(d1, date) else date.fromisoformat(str(d1))
+    if not days or (d1_date - max(days)).days > 7:
+        raise RuntimeError(f"IWM 거래일 조회 실패/낡음(행 {len(days)}, 마지막 {max(days) if days else '-'})")
     return sum(1 for x in days if str(x) > d0 and x < d1) + 1
 
 
@@ -360,7 +365,13 @@ def cmd_sell(dry: bool) -> int:
     for tk, p in _positions().items():
         if p.get("status") != "OPEN" or not p.get("filled_qty"):
             continue
-        n = _sessions_between(p["entry_session"], today)
+        try:
+            n = _sessions_between(p["entry_session"], today)
+        except Exception as exc:  # noqa: BLE001 — 12-01: 그전에는 예외로 작업이 알림 없이 죽어 그날 만기 매도를 놓쳤다
+            notify(f"⚠️ T1 만기 판정 실패 — 오늘 MOO 매도를 내지 못함({type(exc).__name__}: {str(exc)[:120]}). "
+                   f"다음 세션에 다시 판정합니다. 보유 확인 필요.", tag="t1")
+            print(f"[T1 live] 만기 판정 실패 {tk}: {exc}")
+            return 3
         if n >= HOLD:
             due.append((tk, p, n))
     if not due:
