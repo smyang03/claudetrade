@@ -1017,12 +1017,43 @@ _SEC_CALLS = [0]
 SEC_403_TRIP = 2
 _SEC_403_STREAK = [0]
 _SEC_BLOCKED = [False]
+_SEC_BLOCK_REASON = [""]
+# 12-02 시간 상한: 429 백오프도 URL당 합계 상한을 두고(넘으면 403과 같이 실패로 센다),
+# us_scan 전체가 예산(작업 한도 2시간보다 짧은 90분)을 넘기면 남은 조회를 멈춘다.
+SEC_429_URL_CAP = 300.0
+SCAN_BUDGET_SEC = 5400.0
+_SEC_DEADLINE: List[Optional[float]] = [None]
+
+
+def _sec_block(reason: str) -> None:
+    _SEC_BLOCKED[0] = True
+    _SEC_BLOCK_REASON[0] = reason
+    log("US", f"SEC 조회 중단(차단기) — {reason}")
+
+
+def _sec_url_failed(reason: str) -> None:
+    _SEC_403_STREAK[0] += 1
+    if _SEC_403_STREAK[0] >= SEC_403_TRIP:
+        _sec_block(f"{reason} 연속 {_SEC_403_STREAK[0]}건")
+
+
+def _sec_sleep(wait: float) -> bool:
+    """백오프 대기. 대기가 스캔 예산을 넘기면 자지 않고 차단기를 걸고 False."""
+    if _SEC_DEADLINE[0] is not None and time.time() + wait > _SEC_DEADLINE[0]:
+        _sec_block(f"스캔 시간 예산 {SCAN_BUDGET_SEC / 60:.0f}분 초과")
+        return False
+    time.sleep(wait)
+    return True
 
 
 def sec_get(url: str, tries: int = 6) -> Optional[bytes]:
     if _SEC_BLOCKED[0]:
         return None
+    if _SEC_DEADLINE[0] is not None and time.time() > _SEC_DEADLINE[0]:
+        _sec_block(f"스캔 시간 예산 {SCAN_BUDGET_SEC / 60:.0f}분 초과")
+        return None
     got403 = False
+    waited429 = 0.0
     for k in range(tries):
         w = _SEC_LAST[0] + 1.0 / SEC_RATE - time.time()
         if w > 0:
@@ -1038,19 +1069,22 @@ def sec_get(url: str, tries: int = 6) -> Optional[bytes]:
                 return None
             if e.code == 403:
                 if got403:
-                    _SEC_403_STREAK[0] += 1
-                    if _SEC_403_STREAK[0] >= SEC_403_TRIP:
-                        _SEC_BLOCKED[0] = True
-                        log("US", f"SEC 403 연속 {_SEC_403_STREAK[0]}건 — 이번 실행의 SEC 조회 중단(차단기)")
+                    _sec_url_failed("SEC 403")
                     return None
                 got403 = True
                 log("US", f"SEC 403 백오프 {SEC_BACKOFF:.0f}s")
-                time.sleep(SEC_BACKOFF)
+                if not _sec_sleep(SEC_BACKOFF):
+                    return None
                 continue
             if e.code == 429:
                 wait = min(600.0, SEC_BACKOFF * (k + 1))
+                if waited429 + wait > SEC_429_URL_CAP:
+                    _sec_url_failed("SEC 429 대기 상한")
+                    return None
+                waited429 += wait
                 log("US", f"SEC {e.code} 백오프 {wait:.0f}s")
-                time.sleep(wait)
+                if not _sec_sleep(wait):
+                    return None
                 continue
             time.sleep(min(30.0, SEC_BACKOFF / 12 * (k + 1)))
         except Exception:  # noqa: BLE001
@@ -1292,6 +1326,7 @@ def us_finalize(r: Dict) -> None:
 
 def us_scan(d0: date, d1: date, dry: bool, now: Optional[datetime] = None) -> int:
     now = now or now_et()
+    _SEC_DEADLINE[0] = time.time() + SCAN_BUDGET_SEC
     ledger = {r["key"]: r for r in read_jsonl(US_LEDGER)}
     hits, failed = [], []
     for d in _daterange(d0, d1):
@@ -1391,8 +1426,8 @@ def us_scan(d0: date, d1: date, dry: bool, now: Optional[datetime] = None) -> in
         log("US", "SEC 차단기 작동 — 이번 후보는 원장에 기록하지 않음(다음 실행 재시도)")
         if not dry:
             from live_lane_common import notify
-            notify("⚠️ US 자사주 스캔: SEC 403 연속 — 이번 실행 중단(원장 미기록, 다음 실행 재시도). "
-                   "SEC_USER_AGENT(.env.live) 확인 필요.", tag="buyback_us")
+            notify(f"⚠️ US 자사주 스캔 중단: {_SEC_BLOCK_REASON[0]} — 원장 미기록, 다음 실행 재시도. "
+                   "403이면 SEC_USER_AGENT(.env.live) 확인.", tag="buyback_us")
         return 1
     if not dry and new:
         ledger.update({c["key"]: c for c in new})

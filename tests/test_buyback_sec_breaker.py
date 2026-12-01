@@ -29,8 +29,50 @@ def sec_reset(monkeypatch):
     monkeypatch.setattr(B, "_SEC_BLOCKED", [False])
     monkeypatch.setattr(B, "_SEC_LAST", [0.0])
     monkeypatch.setattr(B, "_SEC_CALLS", [0])
+    monkeypatch.setattr(B, "_SEC_BLOCK_REASON", [""])
+    monkeypatch.setattr(B, "_SEC_DEADLINE", [None])
     monkeypatch.setattr(B.time, "sleep", lambda s: None)
     monkeypatch.setattr(B, "log", lambda tag, msg: None)
+
+
+def _always(code):
+    calls = []
+    def http(url, headers, timeout):
+        calls.append(url); raise _http_err(code)
+    return http, calls
+
+
+def test_429_per_url_cap_then_trip(monkeypatch, sec_reset):
+    """429 백오프 60+120 = 180초 뒤 다음 180초는 상한 300초 초과 → URL 실패. 연속 2 URL → 차단."""
+    http, calls = _always(429)
+    monkeypatch.setattr(B, "HTTP", http)
+    assert B.sec_get("u1") is None and len(calls) == 3 and not B._SEC_BLOCKED[0]
+    assert B.sec_get("u2") is None and B._SEC_BLOCKED[0]
+    assert "429" in B._SEC_BLOCK_REASON[0]
+
+
+def test_deadline_passed_blocks_without_call(monkeypatch, sec_reset):
+    http, calls = _always(500)
+    monkeypatch.setattr(B, "HTTP", http)
+    B._SEC_DEADLINE[0] = B.time.time() - 1
+    assert B.sec_get("u") is None and calls == [] and B._SEC_BLOCKED[0]
+    assert "예산" in B._SEC_BLOCK_REASON[0]
+
+
+def test_backoff_beyond_deadline_blocks(monkeypatch, sec_reset):
+    http, calls = _always(403)
+    monkeypatch.setattr(B, "HTTP", http)
+    B._SEC_DEADLINE[0] = B.time.time() + 10      # 60초 백오프가 예산을 넘는다
+    assert B.sec_get("u") is None and len(calls) == 1 and B._SEC_BLOCKED[0]
+
+
+def test_us_scan_sets_deadline(monkeypatch, tmp_path, sec_reset):
+    monkeypatch.setattr(B, "US_LEDGER", tmp_path / "us.jsonl")
+    monkeypatch.setattr(B, "fts_day", lambda q, d: [])
+    before = B.time.time()
+    assert B.us_scan(date(2026, 12, 1), date(2026, 12, 1), dry=True) == 0
+    assert B._SEC_DEADLINE[0] >= before + B.SCAN_BUDGET_SEC - 1
+    assert B.SCAN_BUDGET_SEC < 7200                # 작업 한도 2시간 안
 
 
 def test_sec_get_trips_after_two_403_urls(monkeypatch, sec_reset):
