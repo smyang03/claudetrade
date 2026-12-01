@@ -1012,9 +1012,17 @@ SEC_RATE = 3.5
 SEC_BACKOFF = 60.0
 _SEC_LAST = [0.0]
 _SEC_CALLS = [0]
+# 12-02 차단기: 12-01 밤 연락처 없는 UA로 본문 10건이 전부 403 → 건당 최대 21분 백오프로 3.5시간 매달려 작업 2시간 한도 초과.
+# 같은 URL에서 403이 두 번이면 그 조회는 실패로 치고, 그런 URL이 연속 SEC_403_TRIP개면 이번 실행의 SEC 조회를 멈춘다.
+SEC_403_TRIP = 2
+_SEC_403_STREAK = [0]
+_SEC_BLOCKED = [False]
 
 
 def sec_get(url: str, tries: int = 6) -> Optional[bytes]:
+    if _SEC_BLOCKED[0]:
+        return None
+    got403 = False
     for k in range(tries):
         w = _SEC_LAST[0] + 1.0 / SEC_RATE - time.time()
         if w > 0:
@@ -1022,11 +1030,24 @@ def sec_get(url: str, tries: int = 6) -> Optional[bytes]:
         _SEC_LAST[0] = time.time()
         _SEC_CALLS[0] += 1
         try:
-            return HTTP(url, {"User-Agent": UA, "Accept-Encoding": "identity"}, 40.0)
+            b = HTTP(url, {"User-Agent": UA, "Accept-Encoding": "identity"}, 40.0)
+            _SEC_403_STREAK[0] = 0
+            return b
         except urllib.error.HTTPError as e:
             if e.code == 404:
                 return None
-            if e.code in (403, 429):
+            if e.code == 403:
+                if got403:
+                    _SEC_403_STREAK[0] += 1
+                    if _SEC_403_STREAK[0] >= SEC_403_TRIP:
+                        _SEC_BLOCKED[0] = True
+                        log("US", f"SEC 403 연속 {_SEC_403_STREAK[0]}건 — 이번 실행의 SEC 조회 중단(차단기)")
+                    return None
+                got403 = True
+                log("US", f"SEC 403 백오프 {SEC_BACKOFF:.0f}s")
+                time.sleep(SEC_BACKOFF)
+                continue
+            if e.code == 429:
                 wait = min(600.0, SEC_BACKOFF * (k + 1))
                 log("US", f"SEC {e.code} 백오프 {wait:.0f}s")
                 time.sleep(wait)
@@ -1365,6 +1386,14 @@ def us_scan(d0: date, d1: date, dry: bool, now: Optional[datetime] = None) -> in
                   f"actionable={c['actionable']} 모호={c['ambiguous_total_vs_increment']} {','.join(c['reject_reasons'])}")
         if c["qualifies"] or (c.get("size") or 0) >= US_SIZE_MIN:
             log("US", f"    문장: {c['sentence'][:300]}")
+    if _SEC_BLOCKED[0]:
+        # 차단기 작동 — 일부 조회가 None으로 끝나 후보 필드가 불완전할 수 있으니 이번 결과는 원장에 쓰지 않는다(다음 실행이 전부 재시도).
+        log("US", "SEC 차단기 작동 — 이번 후보는 원장에 기록하지 않음(다음 실행 재시도)")
+        if not dry:
+            from live_lane_common import notify
+            notify("⚠️ US 자사주 스캔: SEC 403 연속 — 이번 실행 중단(원장 미기록, 다음 실행 재시도). "
+                   "SEC_USER_AGENT(.env.live) 확인 필요.", tag="buyback_us")
+        return 1
     if not dry and new:
         ledger.update({c["key"]: c for c in new})
         write_jsonl(US_LEDGER, sorted(ledger.values(), key=lambda r: (r["file_date"], r["accession"])))
