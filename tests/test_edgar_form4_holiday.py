@@ -49,15 +49,15 @@ def test_form4_filings_404_any_day_skips(monkeypatch):
     assert F.form4_filings(date(2026, 5, 26), {}) == []
 
 
-def _run_main(monkeypatch, tmp_path, get, frm, to):
+def _run_main(monkeypatch, tmp_path, get, frm, to, ciks=None, extra=()):
     monkeypatch.setattr(F, "STATE", tmp_path / "state.json")
     monkeypatch.setattr(F, "OUT", tmp_path / "ledger.jsonl")
     monkeypatch.setattr(F, "SLEEP", 0)
-    monkeypatch.setattr(F, "cik_map", lambda: {})
+    monkeypatch.setattr(F, "cik_map", lambda: ciks or {})
     monkeypatch.setattr(F, "_get", get)
     sent = []
     monkeypatch.setattr(live_lane_common, "notify", lambda text, tag="lane": sent.append(text) or True)
-    monkeypatch.setattr(sys, "argv", ["x", "--from", frm, "--to", to])
+    monkeypatch.setattr(sys, "argv", ["x", "--from", frm, "--to", to, *extra])
     rc = F.main()
     st = json.loads((tmp_path / "state.json").read_text(encoding="utf-8")) if (tmp_path / "state.json").exists() else {}
     return rc, st.get("days_done", []), sent
@@ -81,3 +81,41 @@ def test_main_weekday_403_stops_and_alerts(monkeypatch, tmp_path):
     rc, done, sent = _run_main(monkeypatch, tmp_path, get, "2026-05-22", "2026-05-27")
     assert rc == 1 and len(sent) == 1 and "2026-05-26" in sent[0]
     assert done == ["2026-05-22", "2026-05-25"]   # 05-26부터 다음 실행 재시도
+
+
+# ---------------------------------------------------------------- 시간 예산(12-02)
+_IDX = ("Form Type   Company Name   CIK   Date Filed   File Name\n"
+        + "".join(f"4   CO{i}   100   2026-05-26   edgar/data/100/a{i}.txt\n" for i in range(5))).encode()
+
+
+def _clock(monkeypatch, step):
+    t = {"v": 0.0}
+
+    def mono():
+        t["v"] += step
+        return t["v"]
+    monkeypatch.setattr(F.time, "monotonic", mono)
+
+
+def test_budget_stops_mid_day_without_marking_done_rc0(monkeypatch, tmp_path, capsys):
+    _clock(monkeypatch, 10.0)    # 시계를 부를 때마다 10초 — 예산 75초면 둘째 날 도중에 끊긴다
+    rc, done, sent = _run_main(monkeypatch, tmp_path, lambda url, timeout=60.0: _IDX if url.endswith(".idx") else b"",
+                               "2026-05-26", "2026-05-29", ciks={"100": "AAA"}, extra=("--budget-sec", "75"))
+    out = capsys.readouterr().out
+    assert rc == 0 and sent == []
+    assert done == ["2026-05-26"]                         # 끊긴 날은 완료 표시 안 함 → 다음 실행이 같은 날부터
+    assert "따라잡기 진행 중" in out and "남은 평일 3일" in out
+
+
+def test_budget_zero_is_unlimited(monkeypatch, tmp_path):
+    _clock(monkeypatch, 1000.0)
+    rc, done, _ = _run_main(monkeypatch, tmp_path, lambda url, timeout=60.0: _IDX if url.endswith(".idx") else b"",
+                            "2026-05-26", "2026-05-27", ciks={"100": "AAA"}, extra=("--budget-sec", "0"))
+    assert rc == 0 and done == ["2026-05-26", "2026-05-27"]
+
+
+def test_weekday_403_still_alerts_under_budget(monkeypatch, tmp_path):
+    def get(url, timeout=60.0):
+        raise _http_err(403)
+    rc, _, sent = _run_main(monkeypatch, tmp_path, get, "2026-05-26", "2026-05-27")
+    assert rc == 1 and len(sent) == 1

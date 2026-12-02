@@ -5,7 +5,7 @@
 - CIK→ticker: https://www.sec.gov/files/company_tickers.json (캐시 data/analysis/edgar_form345/company_tickers.json)
 - 원장: data/shadow/us_insider_ledger.jsonl (분기 데이터셋과 같은 키 (accession, trans_date, owner, shares)로 멱등). 보고자 전원 저장.
 - User-Agent 필수, ≤8 req/s. 상태: data/analysis/edgar_form345/daily_state.json (처리한 날짜)
-사용: python tools/edgar_form4_daily.py [--from 2026-04-01] [--to 2026-09-05] [--max-days N]
+사용: python tools/edgar_form4_daily.py [--from 2026-04-01] [--to 2026-09-05] [--max-days N] [--budget-sec S(기본 720, 0=무제한)]
 """
 from __future__ import annotations
 
@@ -27,6 +27,9 @@ sys.path.insert(0, str(ROOT / "tools"))
 from sec_ua import sec_user_agent  # noqa: E402
 UA = sec_user_agent()              # 12-01: 연락처는 환경변수 SEC_USER_AGENT(.env.live)
 SLEEP = 0.13
+# 12-02: event_ledgers 단계 한도(900초)에 걸려 강제 종료되면 전체 rc 1이 따라잡기 동안 매일 떠 진짜 실패를 묻는다.
+# 한도의 80%에서 그날까지 저장하고 정상 종료한다(rc 0). 평일 403 멈춤·알림(rc 1)은 그대로. 0이면 무제한.
+BUDGET_SEC = 720.0
 
 
 def _get(url: str, timeout: float = 60.0) -> bytes:
@@ -130,6 +133,10 @@ def main() -> int:
     d0 = date.fromisoformat(args[args.index("--from") + 1]) if "--from" in args else date(2026, 4, 1)
     d1 = date.fromisoformat(args[args.index("--to") + 1]) if "--to" in args else date.today() - timedelta(days=1)
     max_days = int(args[args.index("--max-days") + 1]) if "--max-days" in args else None
+    budget = float(args[args.index("--budget-sec") + 1]) if "--budget-sec" in args else BUDGET_SEC
+    t0 = time.monotonic()
+    over = lambda: budget > 0 and time.monotonic() - t0 >= budget  # noqa: E731
+    out_of_time = False
     ciks = cik_map()
     try:
         st = json.loads(STATE.read_text(encoding="utf-8"))
@@ -153,6 +160,8 @@ def main() -> int:
                 d += timedelta(days=1); continue
             if max_days is not None and n_days >= max_days:
                 break
+            if over():
+                out_of_time = True; break
             try:
                 filings = form4_filings(d, ciks)
             except Exception as exc:  # noqa: BLE001
@@ -160,6 +169,8 @@ def main() -> int:
             time.sleep(SLEEP)
             n_f = 0
             for cik, path in filings:
+                if over():
+                    out_of_time = True; break   # 이 날은 완료로 표시하지 않는다 — 다음 실행이 같은 날부터(행은 키로 멱등)
                 acc = path.rsplit("/", 1)[-1].replace(".txt", "")
                 try:
                     rows = parse_form4(f"https://www.sec.gov/Archives/{path}")
@@ -175,11 +186,17 @@ def main() -> int:
                            "owner": owner, "owners_all": r["owners"], "relationship": r["relationship"], "shares": r["shares"],
                            "price": r["price"], "value": r["value"], "quarter": "daily", "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
                     fh.write(json.dumps(row) + "\n"); seen.add(k2); n_new += 1; n_f += 1
+            if out_of_time:
+                fh.flush(); print(f"[FORM4D] {key} 시간 예산 도달 — 이 날 {n_f}행 저장, 완료 표시 안 함"); break
             done_days.add(key); n_days += 1
             st["days_done"] = sorted(done_days); STATE.write_text(json.dumps(st), encoding="utf-8"); fh.flush()
             print(f"[FORM4D] {key} Form4 {len(filings)}건 → 매수 행 {n_f}")
             d += timedelta(days=1)
     print(f"[FORM4D] 완료 — 일 {n_days} · 신규 {n_new}행 · 원장 {len(seen)}")
+    if out_of_time:
+        left = sum(1 for i in range((d1 - d0).days + 1)
+                   if (x := d0 + timedelta(days=i)).weekday() < 5 and x.isoformat() not in done_days)
+        print(f"[FORM4D] 따라잡기 진행 중 — 시간 예산 {budget:.0f}초 도달, 남은 평일 {left}일(다음 실행에서 이어감)")
     if index_fail:
         # 12-02: 전에는 rc 0으로 조용히 멈춰 6개월을 몰랐다 — 알림 + rc 1(event_ledgers 실패로 아침 요약에 뜬다)
         from live_lane_common import notify
