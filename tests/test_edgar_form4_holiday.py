@@ -83,6 +83,11 @@ def test_main_weekday_403_stops_and_alerts(monkeypatch, tmp_path):
     assert done == ["2026-05-22", "2026-05-25"]   # 05-26부터 다음 실행 재시도
 
 
+def test_sleep_keeps_worst_case_under_sec_limit():
+    # 응답이 가장 빠른 구간(0.05초)에서도 SEC 한도 10 req/s 아래(12-02 커맨드센터: 0.05 기각, 0.08 채택)
+    assert F.SLEEP >= 0.08 and 1 / (0.05 + F.SLEEP) < 8.0
+
+
 # ---------------------------------------------------------------- 시간 예산(12-02)
 _IDX = ("Form Type   Company Name   CIK   Date Filed   File Name\n"
         + "".join(f"4   CO{i}   100   2026-05-26   edgar/data/100/a{i}.txt\n" for i in range(5))).encode()

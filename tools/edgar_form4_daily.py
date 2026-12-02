@@ -26,7 +26,7 @@ STATE = CACHE / "daily_state.json"
 sys.path.insert(0, str(ROOT / "tools"))
 from sec_ua import sec_user_agent  # noqa: E402
 UA = sec_user_agent()              # 12-01: 연락처는 환경변수 SEC_USER_AGENT(.env.live)
-SLEEP = 0.13
+SLEEP = 0.08   # 12-02 0.13→0.08: 최악(응답 0.05초) ≈7.7 req/s로 SEC 한도 10 아래, 평균 ≈5.5 req/s. 더 줄이지 말 것(쉐도우 입력이라 급하지 않다)
 # 12-02: event_ledgers 단계 한도(900초)에 걸려 강제 종료되면 전체 rc 1이 따라잡기 동안 매일 떠 진짜 실패를 묻는다.
 # 한도의 80%에서 그날까지 저장하고 정상 종료한다(rc 0). 평일 403 멈춤·알림(rc 1)은 그대로. 0이면 무제한.
 BUDGET_SEC = 720.0
