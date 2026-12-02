@@ -44,10 +44,11 @@ def _last_positions(rows: list[dict]) -> list[dict]:
 
 
 def iwm_open_ret(d0: str, d1: str) -> float | None:
-    """IWM 시가(d0) → 시가(d1) 수익률. 실패하면 None."""
+    """IWM 시가(d0) → 시가(d1) 수익률(배당 조정 — 연구 벤치와 같은 관례). 실패하면 None.
+    12-02 이전엔 auto_adjust=False라 IWM 분기 배당락을 걸친 창에서 벤치가 약 0.3% 낮아 초과가 부풀었다."""
     try:
         import yfinance as yf
-        df = yf.download("IWM", start=d0, progress=False, auto_adjust=False)
+        df = yf.download("IWM", start=d0, progress=False, auto_adjust=True)
         opens = {x.date().isoformat(): float(v) for x, v in zip(df.index, df["Open"].to_numpy().ravel())}
         return opens[d1] / opens[d0] - 1 if d0 in opens and d1 in opens else None
     except Exception:  # noqa: BLE001
@@ -99,22 +100,71 @@ def canary_conditions(rows: list[dict], loss_limit: float = 50_000) -> list[dict
     return [c]
 
 
+PANIC_REJECT_LINE = {20: -0.248, 40: -0.063}   # %, 역사 247건 기준 n사건 평균의 하위 5% 선(12-02 운영계약 L3 고정값)
+PANIC_CONFIRM_N, PANIC_CONFIRM_T = 60, 2.0
+
+
+def _panic_nights(shadow_rows: list[dict]) -> dict:
+    """세션 날짜 → 그 밤의 코스닥 지수 수익(%) = 다음 세션 index_open / 이 세션 index_close − 1."""
+    ses = sorted((r for r in shadow_rows if r.get("kind") == "session" and r.get("index_close") and r.get("index_open")),
+                 key=lambda r: str(r.get("session_date")))
+    return {str(a["session_date"]): (float(b["index_open"]) / float(a["index_close"]) - 1) * 100
+            for a, b in zip(ses, ses[1:])}
+
+
+def panic_grade(n: int, mean_pct: float | None, excess_pct: float | None, excess_t: float | None) -> str | None:
+    """운영계약 L3 forward 판정 등급(12-02 운영자 "추천안으로 진행"). 20사건 전이면 None.
+    기각 = 평균 < 하위 5% 선 & 초과 < 0 / 후보 = 평균 > 0 & 초과 > 0 / 확정 = 60사건+ & 초과 날짜 t ≥ 2 / 나머지 보류."""
+    if n < PANIC_N or mean_pct is None or excess_pct is None:
+        return None
+    if n >= PANIC_CONFIRM_N and excess_t is not None and excess_t >= PANIC_CONFIRM_T and mean_pct > 0:
+        return "확정"
+    line = PANIC_REJECT_LINE[40] if n >= 40 else PANIC_REJECT_LINE[20]
+    if mean_pct < line and excess_pct < 0:
+        return "기각"
+    if mean_pct > 0 and excess_pct > 0:
+        return "후보"
+    return "보류"
+
+
 def panic_conditions(shadow_rows: list[dict], live_rows: list[dict] = (), loss_limit: float = 50_000,
                      ticker: str = "229200") -> list[dict]:
-    """forward 20건 = 쉐도우 원장(kr_index_etf_panic.jsonl)의 실전 티커 forward 행(mode=live, CLOSED net_pct) —
-    운영계약 L3 '229200 live 행 기준'(11-03). 12-02 이전엔 11-10에 정지된 실전 원장 close 행을 세어
-    9건에서 영원히 멈춰 있었다(판정 배선 오류). 누적 실현은 실전 원장 그대로."""
+    """forward 판정 = 쉐도우 원장(kr_index_etf_panic.jsonl)의 실전 티커 forward 행(mode=live, CLOSED net_pct) —
+    밤 1개당 1사건(같은 밤 다른 티커는 ticker 필터로 빠진다). 12-02 이전엔 11-10에 정지된 실전 원장 close 행을 세어
+    9건에서 영원히 멈춰 있었다(판정 배선 오류). 누적 실현은 실전 원장 그대로.
+    초과 = 신호 밤의 코스닥 지수 밤 수익 평균 − 같은 기간(첫 forward 밤부터) 모든 밤 평균(비용 0 근사)."""
     fwd = sorted((r for r in shadow_rows if r.get("kind") == "trade" and r.get("mode") == "live"
                   and str(r.get("ticker")) == ticker and r.get("status") == "CLOSED" and r.get("net_pct") is not None),
                  key=lambda r: str(r.get("session_date")))
-    rets = [float(r["net_pct"]) / 100 for r in fwd]
-    mean = statistics.fmean(rets) if rets else None
+    by_night: dict = {}
+    for r in fwd:
+        by_night[str(r.get("session_date"))] = float(r["net_pct"])   # 같은 밤 중복 행은 1사건
+    nets = list(by_night.values())
+    mean = statistics.fmean(nets) if nets else None
+    nights = _panic_nights(shadow_rows)
+    excess = excess_t = None
+    if by_night:
+        first = min(by_night)
+        allm = [v for d, v in nights.items() if d >= first]
+        sig = [nights[d] for d in by_night if d in nights]
+        if allm and sig:
+            base = statistics.fmean(allm)
+            diffs = [x - base for x in sig]
+            excess = statistics.fmean(diffs)
+            if len(diffs) >= 2 and statistics.stdev(diffs) > 0:
+                excess_t = excess / (statistics.stdev(diffs) / len(diffs) ** 0.5)
+    n = len(nets)
+    grade = panic_grade(n, mean, excess, excess_t)
+    need = PANIC_N if n <= PANIC_N else (40 if n <= 40 else PANIC_CONFIRM_N)   # 지금 판정 중인(또는 다음) 이정표
     realized = sum(float(r.get("pnl_krw") or 0) for r in live_rows if r.get("kind") == "close")
-    c = {"lane": "L3", "cond": "forward 20건", "n": len(rets), "need": PANIC_N,
-         "value": None if mean is None else round(mean * 100, 2), "reached": len(rets) >= PANIC_N}
-    c["verdict"] = None if not c["reached"] else ("폐기 조건 도달" if mean < 0 else "소액 단계 조건 충족")
-    c["line"] = (f"L3 패닉 쉐도우 forward({ticker}) {len(rets)}/{PANIC_N} · net 평균 "
-                 f"{'—' if mean is None else f'{mean * 100:+.2f}%'}"
+    c = {"lane": "L3", "cond": f"forward {need}사건", "n": n, "need": need,
+         "value": None if mean is None else round(mean, 2),
+         "excess": None if excess is None else round(excess, 2), "grade": grade, "reached": n >= PANIC_N}
+    c["verdict"] = None if grade is None else f"판정 등급 {grade}(운영자 결정)"
+    c["line"] = (f"L3 패닉 쉐도우 forward({ticker}) {n}/{need}사건 · net 평균 "
+                 f"{'—' if mean is None else f'{mean:+.2f}%'}"
+                 f" · 무조건 밤 대비 초과 {'—' if excess is None else f'{excess:+.2f}%p'}"
+                 f" (기각선 평균 < {PANIC_REJECT_LINE[40] if n >= 40 else PANIC_REJECT_LINE[20]:+.3f}% & 초과 < 0)"
                  f" · 실전(정지) 누적 실현 {realized:,.0f}원 (자동 중단 −{loss_limit:,.0f})")
     return [c]
 

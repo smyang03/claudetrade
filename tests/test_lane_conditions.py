@@ -53,10 +53,41 @@ def _panic_shadow(n, net, ticker="229200", mode="live"):
              "session_date": f"2026-11-{i + 1:02d}"} for i in range(n)]
 
 
-def test_panic_forward_20():
-    rows = _panic_shadow(20, -1.0)
+def _sessions(night_pct, days=30, signal_extra=None):
+    """11-01부터 days 세션. 각 밤 지수 수익 = night_pct(%), signal_extra{날짜: %}로 특정 밤만 덮어쓴다."""
+    rows, level = [], 1000.0
+    for i in range(days):
+        d = f"2026-11-{i + 1:02d}"
+        rows.append({"kind": "session", "session_date": d, "index_open": level, "index_close": level})  # 낮 수익 0
+        level *= 1 + (signal_extra or {}).get(d, night_pct) / 100                                    # 이 밤 수익
+    return rows
+
+
+def test_panic_forward_20_reject_grade():
+    """20사건 평균 −1% < −0.248% 이고 신호 밤 지수가 무조건 밤보다 나쁨 → 기각 등급."""
+    sig = {f"2026-11-{i + 1:02d}": -1.0 for i in range(20)}
+    rows = _panic_shadow(20, -1.0) + _sessions(0.2, days=30, signal_extra=sig)
     (c,) = lc.panic_conditions(rows)
-    assert c["reached"] and c["verdict"] == "폐기 조건 도달" and c["value"] == -1.0
+    assert c["reached"] and c["grade"] == "기각" and c["value"] == -1.0 and c["excess"] < 0
+    assert "판정 등급 기각" in c["verdict"] and "20/20사건" in c["line"]
+
+
+def test_panic_grade_table():
+    assert lc.panic_grade(19, -5.0, -1.0, None) is None
+    assert lc.panic_grade(20, -0.3, -0.1, None) == "기각"
+    assert lc.panic_grade(20, -0.3, 0.1, None) == "보류"          # 평균 나쁘지만 시장 대비 플러스
+    assert lc.panic_grade(20, -0.1, -0.1, None) == "보류"         # 기각선 위
+    assert lc.panic_grade(20, 0.1, -0.1, None) == "보류"          # 부호 엇갈림
+    assert lc.panic_grade(20, 0.1, 0.1, 5.0) == "후보"             # 60 미만이면 t 커도 확정 아님
+    assert lc.panic_grade(40, -0.1, -0.1, None) == "기각"         # 40사건 선 −0.063
+    assert lc.panic_grade(60, 0.4, 0.3, 2.1) == "확정"
+    assert lc.panic_grade(60, 0.4, 0.3, 1.9) == "후보"
+
+
+def test_panic_same_night_counts_once():
+    rows = _panic_shadow(3, 1.0) + _panic_shadow(3, -3.0)       # 같은 날짜 229200 행 중복 → 밤 3개
+    (c,) = lc.panic_conditions(rows)
+    assert c["n"] == 3
 
 
 def test_panic_counts_shadow_forward_not_stopped_live_ledger():
