@@ -66,9 +66,9 @@ def _st(tickers, fetched="2026-12-01T12:05:00+00:00"):
 def test_incremental_fetches_only_new_filers_new_tickers_and_today_bucket(tmp_path, monkeypatch):
     tickers = [f"{i:06d}" for i in range(1, 41)]
     known = tickers[:-1]                                    # 마지막 종목은 처음 본다
-    filings = [("000003", "20261202", "임원ㆍ주요주주특정증권등소유상황보고서"),
-               ("000004", "20261202", "[기재정정]임원ㆍ주요주주특정증권등소유상황보고서"),
-               ("000005", "20261130", "임원ㆍ주요주주특정증권등소유상황보고서"),      # 12-01에 이미 불러옴 → 안 부른다
+    filings = [("000003", "20261202", "임원\u318d주요주주특정증권등소유상황보고서"),
+               ("000004", "20261202", "[기재정정]임원\u318d주요주주특정증권등소유상황보고서"),
+               ("000005", "20261130", "임원\u318d주요주주특정증권등소유상황보고서"),      # 12-01에 이미 불러옴 → 안 부른다
                ("000006", "20261202", "주식등의대량보유상황보고서(일반)")]            # 다른 보고서 → 무시
     calls, got, st = _run(tmp_path, monkeypatch, _st(known), tickers, filings)
     bucket = {t for t in known if L._bucket(t) == WED.weekday()}
