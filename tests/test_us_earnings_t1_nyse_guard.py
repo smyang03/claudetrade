@@ -50,3 +50,51 @@ def test_reconcile_marks_reject_and_alerts(tmp_path, monkeypatch):
     pos = [json.loads(x) for x in led.read_text(encoding="utf-8").splitlines()][-1]
     assert pos["status"] == "CLOSED" and pos["close_reason"] == "loo_rejected" and "20.00%" in pos["reject_reason"]
     assert len(sent) == 1 and "YSS" in sent[0]
+
+
+def test_close_krw_uses_fill_fx_and_estimates_fee(monkeypatch):
+    """12-02 회계 대조: 청산 행에 원화 손익·환율·수수료가 없었다."""
+    monkeypatch.setattr(T, "_usdkrw", lambda: 1400.0)
+    p = {"entry_price": 10.0, "filled_qty": 10, "qty": 10, "fx_entry": 1300.0, "cost_krw": 999}
+    r = T._close_krw(p, 10, 12.0)
+    krw_in, krw_out = 10 * 10.0 * 1300.0, 10 * 12.0 * 1400.0
+    assert r["fx_entry_source"] == "fill" and r["pnl_usd"] == 20.0
+    assert r["fee_krw_est"] == round((krw_in + krw_out) * T.FEE_ONE_WAY)
+    assert r["pnl_krw"] == round(krw_out - krw_in - (krw_in + krw_out) * T.FEE_ONE_WAY)
+    assert r["fx_pnl_krw"] == round(10 * 12.0 * 100.0)
+
+
+def test_close_krw_legacy_position_approximates_and_fx_failure_is_none(monkeypatch):
+    monkeypatch.setattr(T, "_usdkrw", lambda: 1400.0)
+    p = {"entry_price": 4.0, "filled_qty": 25, "qty": 25, "cost_krw": 25 * 4.0 * 1350.0}
+    r = T._close_krw(p, 25, 5.0)
+    assert r["fx_entry_source"] == "cost_krw_approx" and r["fx_entry_used"] == 1350.0 and r["pnl_krw"] is not None
+
+    def boom():
+        raise OSError("net")
+    monkeypatch.setattr(T, "_usdkrw", boom)
+    assert T._close_krw(p, 25, 5.0)["pnl_krw"] is None
+
+
+def test_reconcile_sell_writes_krw_fields(tmp_path, monkeypatch):
+    led = tmp_path / "led.jsonl"
+    led.write_text(json.dumps({"kind": "position", "ticker": "LBTYA", "entry_session": "2026-11-03", "status": "OPEN",
+                               "qty": 25, "filled_qty": 25, "entry_price": 8.36, "cost_krw": 300000}) + "\n"
+                   + json.dumps({"kind": "order", "session": "2026-12-02", "ticker": "LBTYA", "side": "sell", "qty": 25,
+                                 "order_no": "9", "success": True, "at": "2026-12-02T14:20:00+00:00"}) + "\n", encoding="utf-8")
+    monkeypatch.setattr(T, "LEDGER", led)
+    monkeypatch.setattr(T, "_today_et", lambda: "2026-12-03")
+    monkeypatch.setattr(T, "_usdkrw", lambda: 1450.0)
+
+    class _Kis:
+        @staticmethod
+        def get_order_fill_us(token, order_no, ticker, at):
+            return {"filled_qty": 25, "fill_price": 10.5}
+
+    monkeypatch.setattr(T, "_kis", lambda: (_Kis, "tok"))
+    import types
+    monkeypatch.setitem(sys.modules, "yfinance", types.SimpleNamespace(download=lambda *a, **k: []))
+    assert T.cmd_reconcile() == 0
+    pos = [json.loads(x) for x in led.read_text(encoding="utf-8").splitlines()][-1]
+    assert pos["status"] == "CLOSED" and pos["close_reason"] == "moo_exit" and pos["fx_exit"] == 1450.0
+    assert isinstance(pos["pnl_krw"], int) and pos["fx_entry_source"] == "cost_krw_approx"

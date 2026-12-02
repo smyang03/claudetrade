@@ -403,6 +403,35 @@ def cmd_sell(dry: bool) -> int:
 
 
 # ------------------------------------------------------------------ reconcile
+FEE_ONE_WAY = 0.0025   # KIS 미국 수수료 편도(11-11 실측) — 추정치. 정본은 브로커 명세
+
+
+def _usdkrw_or_none() -> float | None:
+    try:
+        return _usdkrw()
+    except Exception:  # noqa: BLE001 — 환율 조회 실패가 체결 기록을 막지 않게
+        return None
+
+
+def _close_krw(p: dict, filled: int, px: float) -> dict:
+    """청산 원화 손익(12-02 운영자 "진행해" — 회계 대조에서 청산 행에 원화·환율·수수료가 없던 결함).
+    진입 환율은 체결 기록 때 남긴 fx_entry, 없으면(12-02 이전 포지션) cost_krw ÷ (주수 × 체결가) 근사.
+    pnl_krw = 원화 회수 − 원화 투입 − 수수료(편도 FEE_ONE_WAY 양쪽, 추정). 실패하면 None — 기록은 막지 않는다."""
+    ep = float(p.get("entry_price") or 0)
+    fx0, src = p.get("fx_entry"), "fill"
+    n0 = int(p.get("qty") or p.get("filled_qty") or 0)                  # cost_krw는 주문 주수(qty) 기준으로 계산됐다
+    if not fx0 and p.get("cost_krw") and n0 and ep:
+        fx0, src = float(p["cost_krw"]) / (n0 * ep), "cost_krw_approx"
+    fx1 = _usdkrw_or_none()
+    if not (ep and fx0 and fx1):
+        return {"fx_exit": fx1, "pnl_krw": None}
+    krw_in, krw_out = filled * ep * float(fx0), filled * px * fx1
+    fee = (krw_in + krw_out) * FEE_ONE_WAY
+    return {"fx_entry_used": round(float(fx0), 2), "fx_entry_source": src, "fx_exit": round(fx1, 2),
+            "pnl_usd": round(filled * (px - ep), 2), "fee_krw_est": round(fee),
+            "fx_pnl_krw": round(filled * px * (fx1 - float(fx0))), "pnl_krw": round(krw_out - krw_in - fee)}
+
+
 def cmd_reconcile() -> int:
     import yfinance as yf
     rows = _read(LEDGER)
@@ -433,7 +462,7 @@ def cmd_reconcile() -> int:
         if o["side"] == "buy":
             if filled > 0:
                 out.append({**p, "kind": "position", "status": "OPEN", "filled_qty": filled, "entry_price": px,
-                            "at": _now_iso()})
+                            "fx_entry": _usdkrw_or_none(), "at": _now_iso()})
             else:                              # 거부와 미체결을 가른다(11-16) — 거부는 주문 응답이 '전송 완료'라 여기서만 보인다
                 raw = (f or {}).get("raw") or {}
                 rejected = "거부" in str(raw.get("prcs_stat_name") or "")
@@ -448,7 +477,7 @@ def cmd_reconcile() -> int:
             remaining = int(p.get("filled_qty") or filled) - filled
             out.append({**p, "kind": "position", "status": "OPEN" if remaining > 0 else "CLOSED",   # 부분 체결(리뷰 M2)
                         "filled_qty": max(remaining, 0), "close_reason": None if remaining > 0 else "moo_exit",
-                        "exit_price": px, "gross_ret": ret, "at": _now_iso()})
+                        "exit_price": px, "gross_ret": ret, **_close_krw(p, filled, px), "at": _now_iso()})
         print(f"  {o['side']} {o['ticker']} 체결 {filled}주 @ {px} (공식 시가 {off_open:.2f}, 차이 {bp if bp is None else round(bp, 1)}bp)")
     _append(out)
     return 0
