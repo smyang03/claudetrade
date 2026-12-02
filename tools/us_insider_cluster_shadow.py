@@ -63,6 +63,7 @@ MIN_GROUPS = 3
 DEDUPE_SESS = 60
 RULES = {"U5r_all": False, "U5r_do_all": True}
 PRIMARY = ("U5r_all", 60, "filing", "iwm")
+PROMOTE_N = 30   # docs/operating_model.md L4: 만기 30건, IWM 대비 t ≥ 2 → 소액 단계 (진입 전 탐지분 기준)
 
 # NYSE 휴장일(생성 시점 세션 달력용 — 정산은 실제 IWM 거래일로 스냅)
 NYSE_HOLIDAYS = {
@@ -651,6 +652,11 @@ def cmd_report(json_path: Optional[str]) -> int:
     out["do_variant"] = {"stats": do, "verdict": verdict(do)}
     ph = out["cells"].get("U5r_all|H60|filing|history_ok|iwm", {"n": 0})
     out["primary_history_ok"] = {"stats": ph, "verdict": verdict(ph)}
+    # 승격 진행도(12-02): 운영계약 L4 '만기 30건 → 소액 단계'는 진입 전에 탐지된(actionable) forward만 근거가 된다.
+    # 1차 셀(all)은 과거 소급 정산분(actionable=False)까지 섞여 있어 그대로 두되(사전등록 셀), 승격 근거는 이 줄로 본다.
+    pa = out["cells"].get(f"{PRIMARY[0]}|H{PRIMARY[1]}|{PRIMARY[2]}|actionable|{PRIMARY[3]}", {"n": 0})
+    out["primary_actionable"] = {"stats": pa, "need": PROMOTE_N,
+                                 "verdict": verdict(pa) if pa.get("n", 0) >= PROMOTE_N else "진행 중(만기 미달)"}
     log(f"원장 {out['ledger_rows']}행 · tradable {out['tradable']} · 정산 {out['settled']}")
     for k, st in out["cells"].items():
         if st.get("n") and ("|all|" in k or "|history_ok|" in k):
@@ -658,6 +664,8 @@ def cmd_report(json_path: Optional[str]) -> int:
                 f"t={st['cl_t'] if st['cl_t'] is None else round(st['cl_t'], 2)} med={st['median_evt'] * 100:+.2f}% win={st['win']:.2f}")
     log(f"1차 판정 {out['primary']['cell']}: {out['primary']['verdict']} · 이력완전분만: "
         f"{out['primary_history_ok']['verdict']} · 이사·임원 변형: {out['do_variant']['verdict']}")
+    log(f"승격 진행도(진입 전 탐지분만) {pa.get('n', 0)}/{PROMOTE_N} · {out['primary_actionable']['verdict']}"
+        f" — 1차 셀 n={prim.get('n', 0)} 중 소급 정산분은 승격 근거 아님")
     if json_path:
         Path(json_path).write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
     return 0

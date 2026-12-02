@@ -160,6 +160,26 @@ def test_settle_and_cohort_t():
     assert abs(st["cl_t"] - coh.mean() / (coh.std(ddof=1) / np.sqrt(3))) < 1e-9
 
 
+def test_report_promotion_progress_counts_actionable_only(tmp_path, monkeypatch):
+    """12-02: 1차 셀(all)은 소급 정산분까지 섞인다 — 승격 진행도는 진입 전 탐지분(actionable)만 센다."""
+    import json
+    rows = []
+    for i in range(40):
+        rows.append({"rule": "U5r_all", "H": 60, "entry": "filing", "t0": f"d{i}", "x_iwm": 0.05 + 0.001 * i,
+                     "x_sz": 0.0, "actionable": i < 3, "flag_bottom": False, "flag_dv5m": False})
+    settle = tmp_path / "settle.jsonl"
+    settle.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    monkeypatch.setattr(S, "SETTLE", settle)
+    monkeypatch.setattr(S, "LEDGER", tmp_path / "ledger.jsonl")
+    monkeypatch.setattr(S, "log", lambda *a, **k: None)
+    out_json = tmp_path / "r.json"
+    assert S.cmd_report(str(out_json)) == 0
+    out = json.loads(out_json.read_text(encoding="utf-8"))
+    assert out["primary"]["stats"]["n"] == 40 and out["primary"]["verdict"].startswith("합격")
+    pa = out["primary_actionable"]
+    assert pa["stats"]["n"] == 3 and pa["need"] == 30 and pa["verdict"] == "진행 중(만기 미달)"
+
+
 def test_load_collected_excludes_amendments_and_non_purchase(tmp_path):
     import us_form4_daily as F
     from contextlib import closing
