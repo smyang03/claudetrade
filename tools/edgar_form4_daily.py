@@ -30,6 +30,15 @@ SLEEP = 0.08   # 12-02 0.13→0.08: 최악(응답 0.05초) ≈7.7 req/s로 SEC �
 # 12-02: event_ledgers 단계 한도(900초)에 걸려 강제 종료되면 전체 rc 1이 따라잡기 동안 매일 떠 진짜 실패를 묻는다.
 # 한도의 80%에서 그날까지 저장하고 정상 종료한다(rc 0). 평일 403 멈춤·알림(rc 1)은 그대로. 0이면 무제한.
 BUDGET_SEC = 720.0
+# 12-02: 문서 실패가 있어도 그날을 완료 처리하면 조용한 영구 누락이 된다. 차단(403/429) 연속 3건, 또는 실패가 3건 이상이면서
+# 그날 문서의 5% 이상이면 그날을 완료 표시하지 않고 멈춤·알림·rc 1. 단발 1~2건은 넘어가되 accession을 로그에 남긴다.
+DOC_FAIL_CONSEC = 3
+DOC_FAIL_RATIO = 0.05
+
+
+def _blocked(exc: Exception) -> bool:
+    code = getattr(exc, "code", None)
+    return code in (403, 429) or any(s in str(exc) for s in ("403", "429"))
 
 
 def _get(url: str, timeout: float = 60.0) -> bytes:
@@ -150,7 +159,7 @@ def main() -> int:
                 r = json.loads(line); seen.add((r["accession"], r["trans_date"], r["owner"], r["shares"]))
             except (ValueError, KeyError):
                 continue
-    n_days = 0; n_new = 0; index_fail = None
+    n_days = 0; n_new = 0; index_fail = None; doc_fail = None
     OUT.parent.mkdir(parents=True, exist_ok=True)
     with OUT.open("a", encoding="utf-8") as fh:
         d = d0
@@ -167,7 +176,7 @@ def main() -> int:
             except Exception as exc:  # noqa: BLE001
                 print(f"[FORM4D] {key} 인덱스 실패 {exc}"); index_fail = f"{key} {exc}"; break
             time.sleep(SLEEP)
-            n_f = 0
+            n_f = 0; failed: list[str] = []; consec = 0
             for cik, path in filings:
                 if over():
                     out_of_time = True; break   # 이 날은 완료로 표시하지 않는다 — 다음 실행이 같은 날부터(행은 키로 멱등)
@@ -175,7 +184,13 @@ def main() -> int:
                 try:
                     rows = parse_form4(f"https://www.sec.gov/Archives/{path}")
                 except Exception as exc:  # noqa: BLE001
-                    print(f"[FORM4D] {key} {acc} 파싱 실패 {exc}"); time.sleep(1.0); continue
+                    failed.append(acc)
+                    consec = consec + 1 if _blocked(exc) else 0
+                    print(f"[FORM4D] {key} {acc} 문서 실패 {exc}")
+                    if consec >= DOC_FAIL_CONSEC:
+                        doc_fail = f"{key} 문서 연속 {consec}건 차단(403/429) — 마지막 {acc}"; break
+                    time.sleep(1.0); continue
+                consec = 0
                 time.sleep(SLEEP)
                 for r in rows:
                     owner = (r["owners"] or [""])[0]
@@ -188,19 +203,25 @@ def main() -> int:
                     fh.write(json.dumps(row) + "\n"); seen.add(k2); n_new += 1; n_f += 1
             if out_of_time:
                 fh.flush(); print(f"[FORM4D] {key} 시간 예산 도달 — 이 날 {n_f}행 저장, 완료 표시 안 함"); break
+            if not doc_fail and len(failed) >= DOC_FAIL_CONSEC and len(failed) >= DOC_FAIL_RATIO * len(filings):
+                doc_fail = f"{key} 문서 실패 {len(failed)}/{len(filings)}건(≥{DOC_FAIL_RATIO:.0%})"
+            if doc_fail:
+                fh.flush(); print(f"[FORM4D] {doc_fail} — 이 날 완료 표시 안 함(다음 실행 재시도)"); break
             done_days.add(key); n_days += 1
             st["days_done"] = sorted(done_days); STATE.write_text(json.dumps(st), encoding="utf-8"); fh.flush()
-            print(f"[FORM4D] {key} Form4 {len(filings)}건 → 매수 행 {n_f}")
+            print(f"[FORM4D] {key} Form4 {len(filings)}건 → 매수 행 {n_f}"
+                  + (f" · 문서 실패 {len(failed)}건 넘어감: {', '.join(failed)}" if failed else ""))
             d += timedelta(days=1)
     print(f"[FORM4D] 완료 — 일 {n_days} · 신규 {n_new}행 · 원장 {len(seen)}")
     if out_of_time:
         left = sum(1 for i in range((d1 - d0).days + 1)
                    if (x := d0 + timedelta(days=i)).weekday() < 5 and x.isoformat() not in done_days)
         print(f"[FORM4D] 따라잡기 진행 중 — 시간 예산 {budget:.0f}초 도달, 남은 평일 {left}일(다음 실행에서 이어감)")
-    if index_fail:
+    if index_fail or doc_fail:
         # 12-02: 전에는 rc 0으로 조용히 멈춰 6개월을 몰랐다 — 알림 + rc 1(event_ledgers 실패로 아침 요약에 뜬다)
         from live_lane_common import notify
-        notify(f"⚠️ US Form 4 일별 수집 정지: {index_fail}\n휴무일 아님 — SEC 차단(User-Agent) 등 확인 필요. 다음 실행에서 같은 날짜부터 재시도.",
+        why = "휴무일 아님" if index_fail else "문서 조회 실패로 그날 원장이 빌 수 있어"
+        notify(f"⚠️ US Form 4 일별 수집 정지: {index_fail or doc_fail}\n{why} — SEC 차단(User-Agent·속도) 등 확인 필요. 다음 실행에서 같은 날짜부터 재시도.",
                tag="form4")
         return 1
     return 0

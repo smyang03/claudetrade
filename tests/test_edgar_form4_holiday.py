@@ -53,6 +53,7 @@ def _run_main(monkeypatch, tmp_path, get, frm, to, ciks=None, extra=()):
     monkeypatch.setattr(F, "STATE", tmp_path / "state.json")
     monkeypatch.setattr(F, "OUT", tmp_path / "ledger.jsonl")
     monkeypatch.setattr(F, "SLEEP", 0)
+    monkeypatch.setattr(F.time, "sleep", lambda s: None)
     monkeypatch.setattr(F, "cik_map", lambda: ciks or {})
     monkeypatch.setattr(F, "_get", get)
     sent = []
@@ -117,6 +118,48 @@ def test_budget_zero_is_unlimited(monkeypatch, tmp_path):
     rc, done, _ = _run_main(monkeypatch, tmp_path, lambda url, timeout=60.0: _IDX if url.endswith(".idx") else b"",
                             "2026-05-26", "2026-05-27", ciks={"100": "AAA"}, extra=("--budget-sec", "0"))
     assert rc == 0 and done == ["2026-05-26", "2026-05-27"]
+
+
+def _idx(n):
+    return ("Form Type   Company Name   CIK   Date Filed   File Name\n"
+            + "".join(f"4   CO{i}   100   2026-05-26   edgar/data/100/a{i}.txt\n" for i in range(n))).encode()
+
+
+def _docs(n, bad):
+    def get(url, timeout=60.0):
+        if url.endswith(".idx"):
+            return _idx(n)
+        name = url.rsplit("/", 1)[-1].replace(".txt", "")
+        if name in bad:
+            raise bad[name]
+        return b""
+    return get
+
+
+def test_three_consecutive_blocked_docs_stop_day_alert_rc1(monkeypatch, tmp_path):
+    bad = {f"a{i}": _http_err(403) for i in (3, 4, 5)}
+    rc, done, sent = _run_main(monkeypatch, tmp_path, _docs(100, bad), "2026-05-26", "2026-05-27", ciks={"100": "AAA"})
+    assert rc == 1 and done == [] and len(sent) == 1 and "연속 3건" in sent[0]
+
+
+def test_scattered_failures_at_5pct_stop_day(monkeypatch, tmp_path):
+    bad = {f"a{i}": ConnectionError("reset") for i in (1, 10, 20, 30, 40)}   # 5/100 = 5%, 차단 아님·비연속
+    rc, done, sent = _run_main(monkeypatch, tmp_path, _docs(100, bad), "2026-05-26", "2026-05-26", ciks={"100": "AAA"})
+    assert rc == 1 and done == [] and "5/100" in sent[0]
+
+
+def test_one_or_two_failures_pass_and_log_accessions(monkeypatch, tmp_path, capsys):
+    bad = {"a7": _http_err(429), "a9": _http_err(403)}                        # 2건 — 비연속, 10건 중 20%여도 3건 미만
+    rc, done, sent = _run_main(monkeypatch, tmp_path, _docs(10, bad), "2026-05-26", "2026-05-26", ciks={"100": "AAA"})
+    out = capsys.readouterr().out
+    assert rc == 0 and done == ["2026-05-26"] and sent == []
+    assert "문서 실패 2건 넘어감: a7, a9" in out
+
+
+def test_blocked_counter_resets_on_success(monkeypatch, tmp_path):
+    bad = {f"a{i}": _http_err(403) for i in (1, 2, 4, 5)}                     # 2연속·성공·2연속 → 연속 3 미달, 4/100 < 5%
+    rc, done, _ = _run_main(monkeypatch, tmp_path, _docs(100, bad), "2026-05-26", "2026-05-26", ciks={"100": "AAA"})
+    assert rc == 0 and done == ["2026-05-26"]
 
 
 def test_weekday_403_still_alerts_under_budget(monkeypatch, tmp_path):
