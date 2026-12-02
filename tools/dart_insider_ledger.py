@@ -9,7 +9,7 @@
 - 재개 가능(상태 파일). 호출 간격 0.12s. DART 일일 한도(공시 레인이 같은 키를 쓴다)를 고려해 실패 3회면 중단.
 
 원장: data/shadow/kr_insider_ledger.jsonl (소유보고), data/shadow/kr_insider_plan_ledger.jsonl (거래계획)
-사용: python tools/dart_insider_ledger.py [--plans-only|--holdings-only] [--max N] [--refresh-days D(기본 1)]
+사용: python tools/dart_insider_ledger.py [--plans-only|--holdings-only] [--max N] [--refresh-days D(기본 1, 전 종목 모드에서만)] [--full]
 """
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+import zlib
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -66,12 +67,88 @@ def _save_state(st: dict) -> None:
     STATE.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
 
 
-def holdings(key: str, max_n: int | None, refresh_days: int = 1) -> int:
+HOLD_OVERLAP_DAYS = 7         # 늦게 색인되는 공시를 위해 마지막으로 끝까지 훑은 날보다 이만큼 앞에서 다시 시작
+HOLD_MAX_GAP_DAYS = 30        # 목록 조회가 이보다 오래 끊겼으면 전 종목 재조회로 돌아간다
+HOLD_BUCKETS = 5              # 안전망: 종목을 5조로 나눠 평일마다 한 조씩 재조회(주 1회 전 종목)
+HOLD_REPORT = ("임원", "소유상황")
+
+
+def _bucket(tk: str) -> int:
+    return zlib.crc32(tk.encode("utf-8")) % HOLD_BUCKETS
+
+
+def holdings_scan_start(st: dict, today: date) -> date | None:
+    """소유보고 목록 조회 시작일(12-02). None이면 전 종목 재조회. 상태가 없으면 가장 오래된 종목 조회일에서 시작한다
+    (그 날까지는 모든 종목을 elestock 전체 이력으로 이미 받았다)."""
+    raw = st.get("holdings_scanned_through")
+    if not raw:
+        fa = [str(v)[:10] for v in (st.get("holdings_fetched_at") or {}).values()]
+        raw = min(fa) if fa else ""
+    try:
+        last = date.fromisoformat(str(raw))
+    except ValueError:
+        return None
+    last = min(today, last)
+    if (today - last).days > HOLD_MAX_GAP_DAYS:
+        return None
+    return last - timedelta(days=HOLD_OVERLAP_DAYS)
+
+
+def recent_holding_filers(key: str, start: date, end: date) -> tuple[dict[str, str], int, bool]:
+    """지분공시(D) 목록에서 임원·주요주주 소유상황보고서(정정 포함)를 낸 종목 → 가장 늦은 접수일(YYYY-MM-DD).
+    반환 (종목→접수일, 호출 수, 끝까지 성공했는가)."""
+    out: dict[str, str] = {}
+    n_calls = 0; page = 1
+    while True:
+        q = urllib.parse.urlencode({"crtfc_key": key, "bgn_de": start.strftime("%Y%m%d"), "end_de": end.strftime("%Y%m%d"),
+                                    "pblntf_ty": "D", "page_no": page, "page_count": 100})
+        try:
+            d = json.loads(_get(f"https://opendart.fss.or.kr/api/list.json?{q}")); n_calls += 1
+        except Exception as exc:  # noqa: BLE001
+            print(f"[INSIDER] 소유보고 목록 실패 {start}~{end} p{page} {exc}"); return out, n_calls, False
+        if d.get("status") not in ("000", "013"):
+            print(f"[INSIDER] 소유보고 목록 status {d.get('status')} {d.get('message')}"); return out, n_calls, False
+        for r in d.get("list", []) or []:
+            nm = r.get("report_nm") or ""; sc = (r.get("stock_code") or "").strip()
+            if sc and all(w in nm for w in HOLD_REPORT):
+                dt = str(r.get("rcept_dt") or "")
+                dt = f"{dt[:4]}-{dt[4:6]}-{dt[6:8]}" if len(dt) == 8 else dt
+                out[sc] = max(out.get(sc, ""), dt)
+        if page >= int(d.get("total_page") or 1):
+            return out, n_calls, True
+        page += 1; time.sleep(SLEEP)
+
+
+def holdings(key: str, max_n: int | None, refresh_days: int = 1, full: bool = False) -> int:
+    """12-02 증분화: 그전에는 refresh_days마다 전 종목(약 1,900개)을 elestock으로 다시 불러 DART 응답이 느려지자
+    817초(event_ledgers 단계 한도 900초)까지 늘었다. 이제는 ① 마지막 조회 −7일부터 목록에서 소유보고를 낸 종목 중
+    그 공시 뒤로 아직 안 불러온 종목 ② 처음 보는 종목 ③ 오늘 차례인 안전망 조(1/5)만 부른다.
+    목록 조회가 실패하거나 30일 넘게 끊겼거나 --full이면 예전처럼 전 종목(refresh_days 기준)."""
     corp = json.loads(CORP_MAP.read_text(encoding="utf-8"))
     tickers = sorted(p.stem[3:] for p in KR_DIR.glob("kr_*.csv"))
     st = _state(); done = set(st.get("holdings_done", []))
     fetched_at: dict[str, str] = st.get("holdings_fetched_at", {})
     now = datetime.now(timezone.utc)
+    today = date.today()
+    filers: dict[str, str] | None = None
+    list_ok = False; n_list = 0
+    start = None if full else holdings_scan_start(st, today)
+    if start is not None:
+        filers, n_list, list_ok = recent_holding_filers(key, start, today)
+        print(f"[INSIDER] 소유보고 목록 {start} ~ {today} · 호출 {n_list} · 공시 종목 {len(filers)}" + ("" if list_ok else " · 실패 → 전 종목"))
+        if not list_ok:
+            filers = None
+    today_bucket = today.weekday() if today.weekday() < HOLD_BUCKETS else None
+
+    def wanted(tk: str) -> bool:
+        last = fetched_at.get(tk)
+        if filers is None:   # 전 종목 모드(예전 동작)
+            return not (tk in done and last and (now - datetime.fromisoformat(last)).days < refresh_days)
+        if tk not in done or not last:
+            return True
+        if tk in filers and str(last)[:10] <= filers[tk]:
+            return True      # 공시일 당일 이전에 불러온 종목 — 같은 날 불렀어도 그 뒤 공시일 수 있어 다시 부른다
+        return _bucket(tk) == today_bucket
     seen = set()
     if OUT_HOLD.exists():
         for line in OUT_HOLD.read_text(encoding="utf-8").splitlines():
@@ -79,17 +156,16 @@ def holdings(key: str, max_n: int | None, refresh_days: int = 1) -> int:
                 seen.add(json.loads(line).get("rcept_no"))
             except ValueError:
                 continue
-    n_rows = 0; fails = 0; n_calls = 0
+    n_rows = 0; fails = 0; n_calls = 0; aborted = False
     with OUT_HOLD.open("a", encoding="utf-8") as fh:
         for tk in tickers:
             cc = corp.get(tk)
             if not cc:
                 continue
-            last = fetched_at.get(tk)
-            if tk in done and last and (now - datetime.fromisoformat(last)).days < refresh_days:
-                continue   # Codex P1: 완료 종목도 refresh_days마다 재조회(elestock은 전체 이력 → 새 보고서만 append)
+            if not wanted(tk):
+                continue   # Codex P1: 완료 종목도 재조회(elestock은 전체 이력 → 새 보고서만 append)
             if max_n is not None and n_calls >= max_n:
-                break
+                aborted = True; break
             q = urllib.parse.urlencode({"crtfc_key": key, "corp_code": cc})
             try:
                 d = json.loads(_get(f"https://opendart.fss.or.kr/api/elestock.json?{q}"))
@@ -97,10 +173,10 @@ def holdings(key: str, max_n: int | None, refresh_days: int = 1) -> int:
             except Exception as exc:  # noqa: BLE001
                 fails += 1; print(f"[INSIDER] {tk} 호출 실패 {exc}")
                 if fails >= 3:
-                    print("[INSIDER] 실패 3회 — 중단(재개 가능)"); break
+                    print("[INSIDER] 실패 3회 — 중단(재개 가능)"); aborted = True; break
                 time.sleep(2.0); continue
             if d.get("status") == "020":   # 한도 초과
-                print("[INSIDER] DART 일일 한도 초과 — 중단(재개 가능)"); break
+                print("[INSIDER] DART 일일 한도 초과 — 중단(재개 가능)"); aborted = True; break
             if d.get("status") not in ("000", "013"):
                 print(f"[INSIDER] {tk} status {d.get('status')} {d.get('message')}")
             for r in d.get("list", []) or []:
@@ -119,7 +195,10 @@ def holdings(key: str, max_n: int | None, refresh_days: int = 1) -> int:
                 st["holdings_done"] = sorted(done); st["holdings_fetched_at"] = fetched_at; _save_state(st); fh.flush()
                 print(f"[INSIDER] {n_calls}회 호출 · {n_rows}행")
             time.sleep(SLEEP)
-    st["holdings_done"] = sorted(done); st["holdings_fetched_at"] = fetched_at; _save_state(st)
+    st["holdings_done"] = sorted(done); st["holdings_fetched_at"] = fetched_at
+    if not aborted and fails == 0 and (list_ok or filers is None):
+        st["holdings_scanned_through"] = today.isoformat()   # 끝까지 돈 날만 앞으로 민다(실패·중단이면 다음에 같은 창부터)
+    _save_state(st)
     print(f"[INSIDER] 소유보고 완료 — 호출 {n_calls} · 신규 행 {n_rows} · 종목 {len(done)}")
     return n_rows
 
@@ -226,7 +305,7 @@ def main() -> int:
     OUT_HOLD.parent.mkdir(parents=True, exist_ok=True)
     refresh_days = int(args[args.index("--refresh-days") + 1]) if "--refresh-days" in args else 1
     if "--plans-only" not in args:
-        holdings(key, max_n, refresh_days)
+        holdings(key, max_n, refresh_days, full="--full" in args)
     if "--holdings-only" not in args:
         plans(key, max_n)
     return 0
