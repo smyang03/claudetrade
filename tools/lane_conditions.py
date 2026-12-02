@@ -99,16 +99,23 @@ def canary_conditions(rows: list[dict], loss_limit: float = 50_000) -> list[dict
     return [c]
 
 
-def panic_conditions(rows: list[dict], loss_limit: float = 50_000) -> list[dict]:
-    closes = [r for r in rows if r.get("kind") == "close" and r.get("entry_price") and r.get("qty")]
-    rets = [float(r["pnl_krw"]) / (float(r["entry_price"]) * float(r["qty"])) for r in closes]
+def panic_conditions(shadow_rows: list[dict], live_rows: list[dict] = (), loss_limit: float = 50_000,
+                     ticker: str = "229200") -> list[dict]:
+    """forward 20건 = 쉐도우 원장(kr_index_etf_panic.jsonl)의 실전 티커 forward 행(mode=live, CLOSED net_pct) —
+    운영계약 L3 '229200 live 행 기준'(11-03). 12-02 이전엔 11-10에 정지된 실전 원장 close 행을 세어
+    9건에서 영원히 멈춰 있었다(판정 배선 오류). 누적 실현은 실전 원장 그대로."""
+    fwd = sorted((r for r in shadow_rows if r.get("kind") == "trade" and r.get("mode") == "live"
+                  and str(r.get("ticker")) == ticker and r.get("status") == "CLOSED" and r.get("net_pct") is not None),
+                 key=lambda r: str(r.get("session_date")))
+    rets = [float(r["net_pct"]) / 100 for r in fwd]
     mean = statistics.fmean(rets) if rets else None
-    realized = sum(float(r.get("pnl_krw") or 0) for r in rows if r.get("kind") == "close")
+    realized = sum(float(r.get("pnl_krw") or 0) for r in live_rows if r.get("kind") == "close")
     c = {"lane": "L3", "cond": "forward 20건", "n": len(rets), "need": PANIC_N,
          "value": None if mean is None else round(mean * 100, 2), "reached": len(rets) >= PANIC_N}
     c["verdict"] = None if not c["reached"] else ("폐기 조건 도달" if mean < 0 else "소액 단계 조건 충족")
-    c["line"] = (f"L3 패닉 {len(rets)}/{PANIC_N} · net 평균 {'—' if mean is None else f'{mean * 100:+.2f}%'}"
-                 f" · 누적 실현 {realized:,.0f}원 (자동 중단 −{loss_limit:,.0f})")
+    c["line"] = (f"L3 패닉 쉐도우 forward({ticker}) {len(rets)}/{PANIC_N} · net 평균 "
+                 f"{'—' if mean is None else f'{mean * 100:+.2f}%'}"
+                 f" · 실전(정지) 누적 실현 {realized:,.0f}원 (자동 중단 −{loss_limit:,.0f})")
     return [c]
 
 
@@ -127,12 +134,35 @@ def index_incl_conditions(rows: list[dict], loss_limit: float = 100_000) -> list
     return [c]
 
 
-def all_conditions(sh: Path = SH, bench: Callable[[str, str], float | None] = iwm_open_ret) -> list[dict]:
+def _start_cfg_env(cfg: Path = ROOT / "config" / "v2_start_config.json") -> dict:
+    """손실 한도·티커 표시용 — start-config env_overrides(.env.live와 두 소스 일치가 계약, 비밀 아님).
+    12-02 이전엔 함수 기본값 5만을 그대로 찍어 캐너리 실제 한도 20만과 달랐다."""
+    try:
+        return json.loads(cfg.read_text(encoding="utf-8")).get("env_overrides") or {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _num(env: dict, key: str, default: float) -> float:
+    try:
+        return float(env.get(key) or default)
+    except (TypeError, ValueError):
+        return default
+
+
+def all_conditions(sh: Path = SH, bench: Callable[[str, str], float | None] = iwm_open_ret,
+                   env: dict | None = None) -> list[dict]:
+    env = _start_cfg_env() if env is None else env
+    panic_tk = str(env.get("KR_PANIC_MICRO_TICKER") or "229200")
     out = []
     for fn, f in (("us_earnings_t1_live.jsonl", lambda r: t1_conditions(r, bench)),
-                  ("kr_buyback_canary_live.jsonl", canary_conditions),
-                  ("kr_panic_etf_micro_live.jsonl", panic_conditions),
-                  ("kr_index_inclusion_live.jsonl", index_incl_conditions)):
+                  ("kr_buyback_canary_live.jsonl",
+                   lambda r: canary_conditions(r, _num(env, "KR_BUYBACK_CANARY_LOSS_LIMIT_KRW", 50_000))),
+                  ("kr_panic_etf_micro_live.jsonl",
+                   lambda r: panic_conditions(_read(sh / "kr_index_etf_panic.jsonl"), r,
+                                              _num(env, "KR_PANIC_MICRO_LOSS_LIMIT_KRW", 50_000), panic_tk)),
+                  ("kr_index_inclusion_live.jsonl",
+                   lambda r: index_incl_conditions(r, _num(env, "KR_INDEX_INCL_LOSS_LIMIT_KRW", 100_000)))):
         try:
             out += f(_read(sh / fn))
         except Exception as exc:  # noqa: BLE001 — 보고 도구라 한 레인 실패가 보고 전체를 막지 않게

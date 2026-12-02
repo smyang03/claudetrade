@@ -48,10 +48,33 @@ def test_t1_bench_failure_is_not_silent():
     assert c2["n"] == 50 and c2["verdict"] == "벤치 산출 실패" and "벤치 산출 실패 50" in c2["line"]
 
 
+def _panic_shadow(n, net, ticker="229200", mode="live"):
+    return [{"kind": "trade", "mode": mode, "ticker": ticker, "status": "CLOSED", "net_pct": net,
+             "session_date": f"2026-11-{i + 1:02d}"} for i in range(n)]
+
+
 def test_panic_forward_20():
-    rows = [{"kind": "close", "entry_price": 10000.0, "qty": 10, "pnl_krw": -1000} for _ in range(20)]
+    rows = _panic_shadow(20, -1.0)
     (c,) = lc.panic_conditions(rows)
     assert c["reached"] and c["verdict"] == "폐기 조건 도달" and c["value"] == -1.0
+
+
+def test_panic_counts_shadow_forward_not_stopped_live_ledger():
+    """12-02 배선 오류: 실전 정지 원장 close 9건만 세면 20건에 영원히 못 닿는다 — 쉐도우 forward 행을 센다."""
+    shadow = (_panic_shadow(16, 0.5) + _panic_shadow(5, 9.0, ticker="233740")
+              + _panic_shadow(30, -5.0, mode="backfill") + [{"kind": "session", "ticker": "229200"}])
+    live = [{"kind": "close", "entry_price": 10000.0, "qty": 10, "pnl_krw": -5000} for _ in range(9)]
+    (c,) = lc.panic_conditions(shadow, live, loss_limit=50_000)
+    assert c["n"] == 16 and not c["reached"] and c["value"] == 0.5
+    assert "−45,000" not in c["line"] and "-45,000" in c["line"] and "16/20" in c["line"]
+
+
+def test_all_conditions_uses_configured_loss_limits(tmp_path):
+    out = lc.all_conditions(tmp_path, bench=lambda a, b: None,
+                            env={"KR_BUYBACK_CANARY_LOSS_LIMIT_KRW": "200000", "KR_PANIC_MICRO_LOSS_LIMIT_KRW": "50000",
+                                 "KR_INDEX_INCL_LOSS_LIMIT_KRW": "100000"})
+    canary = next(c for c in out if c["lane"] == "L2")
+    assert "자동 중단 −200,000" in canary["line"]
 
 
 def test_canary_counts_only_h5_exits():
@@ -70,8 +93,8 @@ def test_index_incl_open_round_not_counted():
 
 
 def test_all_conditions_survives_bad_lane(tmp_path):
-    (tmp_path / "kr_panic_etf_micro_live.jsonl").write_text('{"kind": "close", "entry_price": 0, "qty": 1, "pnl_krw": 1}\n'
-                                                           '{"kind": "close", "entry_price": "x", "qty": 1, "pnl_krw": 1}\n',
-                                                           encoding="utf-8")
-    out = lc.all_conditions(tmp_path, bench=lambda a, b: None)
+    (tmp_path / "kr_index_etf_panic.jsonl").write_text(
+        '{"kind": "trade", "mode": "live", "ticker": "229200", "status": "CLOSED", "net_pct": "x", "session_date": "s"}\n',
+        encoding="utf-8")
+    out = lc.all_conditions(tmp_path, bench=lambda a, b: None, env={})
     assert any(c["cond"] == "계산 실패" for c in out) and any(c["lane"] == "T1" for c in out)
