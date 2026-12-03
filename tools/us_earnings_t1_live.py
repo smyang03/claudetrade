@@ -529,6 +529,45 @@ def cmd_reconcile() -> int:
     return 0
 
 
+def realized_closes(rows: list[dict], fx_on=None, month: str | None = None) -> list[dict]:
+    """만기 청산(moo_exit) 원화 실현 목록 — 리포트용(12-04 커맨드센터: 월보가 T1을 없는 kind='close'로 읽어 늘 0이었다).
+    청산 세션 = 진입 뒤 마지막 매도 주문 세션(ET). 원화 손익 우선순위: pnl_correction 보정값 → 원 행 pnl_krw →
+    (12-02 이전 청산이라 원화 필드가 없으면) _close_krw 재계산(청산 환율 = 청산 세션 KRW=X 종가). 원본값은 pnl_krw_original로 병기."""
+    fx_on = fx_on or _usdkrw_on
+    corr = {(r.get("ticker"), r.get("entry_session")): r for r in rows if r.get("kind") == "pnl_correction"}
+    sells = {r["order_no"]: r for r in rows if r.get("kind") == "order" and r.get("side") == "sell" and r.get("order_no")}
+    last: dict[str, dict] = {}
+    out = []
+    for r in rows:
+        if r.get("kind") != "position":
+            continue
+        prev, last[r["ticker"]] = last.get(r["ticker"]), r
+        if not (r.get("status") == "CLOSED" and r.get("close_reason") == "moo_exit" and r.get("exit_price")
+                and (prev or {}).get("status") != "CLOSED"):
+            continue
+        d0 = str(r.get("entry_session") or "")
+        fills = [f for f in rows if f.get("kind") == "fill" and f.get("side") == "sell" and f.get("ticker") == r["ticker"]
+                 and str(sells.get(f.get("order_no"), {}).get("session", "")) > d0]
+        exit_s = max((str(sells[f["order_no"]]["session"]) for f in fills), default=None)
+        if month and str(exit_s or "")[:7] != month:      # 그 달만 — 다른 달 청산 환율 조회를 하지 않게
+            continue
+        sold = sum(int(f.get("filled_qty") or 0) for f in fills) or int(r.get("qty") or 0)
+        c = corr.get((r["ticker"], r.get("entry_session")))
+        rec = {"ticker": r["ticker"], "entry_session": d0, "exit_session": exit_s, "qty": sold,
+               "gross_ret": r.get("gross_ret"), "pnl_krw_original": r.get("pnl_krw")}
+        if c and c.get("pnl_krw_corrected") is not None:
+            rec.update(pnl_krw=c["pnl_krw_corrected"], source="pnl_correction", fx_entry_source=c.get("fx_entry_corrected_source"))
+        elif r.get("pnl_krw") is not None:
+            rec.update(pnl_krw=r["pnl_krw"], source="ledger", fx_entry_source=r.get("fx_entry_source"))
+        else:
+            fx1 = fx_on(exit_s) if exit_s else None
+            k = _close_krw(r, sold, float(r["exit_price"]), fx1=fx1) if fx1 else {"pnl_krw": None}
+            rec.update(pnl_krw=k.get("pnl_krw"), source="recomputed", fx_entry_source=k.get("fx_entry_source"),
+                       fx_exit=k.get("fx_exit"))
+        out.append(rec)
+    return out
+
+
 def cmd_fx_correct(dry: bool) -> int:
     """12-04: 근사 진입 환율(cost_krw_approx)로 기록된 CLOSED 행의 원화 손익 보정. 원장 원본은 건드리지 않고
     kind=pnl_correction 행을 덧붙인다(같은 티커·진입 세션에 이미 있으면 건너뜀). 청산 환율은 원 행의 fx_exit 그대로."""

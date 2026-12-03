@@ -24,8 +24,19 @@ sys.path.insert(0, str(ROOT / "tools"))
 OUT = ROOT / "data" / "analysis" / "account_monthly"
 SH = ROOT / "data" / "shadow"
 LANES = {"panic": ("kr_panic_etf_micro_live.jsonl", "close", "exit_session", "pnl_krw"),
-         "canary": ("kr_buyback_canary_live.jsonl", "position", None, "pnl_krw"),
-         "t1": ("us_earnings_t1_live.jsonl", "close", "exit_session", "pnl_krw")}
+         "canary": ("kr_buyback_canary_live.jsonl", "position", None, "pnl_krw")}
+# T1은 kind='close' 행이 없다(CLOSED position 행 + pnl_correction) — 12-04 전에는 위 표로 읽어 월보 T1이 늘 0이었다.
+T1_LEDGER = "us_earnings_t1_live.jsonl"
+
+
+def t1_month(ym: str, rows: list[dict], fx_on=None) -> dict:
+    from us_earnings_t1_live import realized_closes
+    xs = realized_closes(rows, fx_on, month=ym)
+    ok = [x for x in xs if x.get("pnl_krw") is not None]
+    orig = [x for x in ok if x.get("pnl_krw_original") is not None]
+    return {"n": len(xs), "pnl_krw": round(sum(float(x["pnl_krw"]) for x in ok)),
+            "pnl_krw_original_sum": round(sum(float(x["pnl_krw_original"]) for x in orig)) if orig else None,
+            "missing_krw": len(xs) - len(ok), "items": xs}
 
 
 def month_range(ym: str | None) -> tuple[str, str, str]:
@@ -40,6 +51,22 @@ def month_range(ym: str | None) -> tuple[str, str, str]:
 
 def _read(p: Path) -> list[dict]:
     return [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines() if x.strip()] if p.exists() else []
+
+
+US_ROW_KEY = ("trad_day", "ovrs_pdno", "slcl_qty", "pchs_avg_pric", "avg_sll_unpr", "ovrs_rlzt_pfls_amt")
+
+
+def dedupe_us_rows(rows: list[dict]) -> list[dict]:
+    """거래소별 조회(NASD·NYSE·AMEX)가 같은 매도 행을 중복으로 돌려줄 때가 있다(12-04 실측: STLA 11-25 행이 NASD·NYSE 둘 다 —
+    11월 US 실현이 −68,456원 이중 계상). 같은 날·종목·수량·단가·손익 행은 하나로 센다."""
+    seen, out = set(), []
+    for r in rows:
+        k = tuple(str(r.get(f) or "") for f in US_ROW_KEY)
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(r)
+    return out
 
 
 def summarize_broker(kr_rows: list[dict], us_rows: list[dict]) -> dict:
@@ -79,6 +106,7 @@ def lane_closes(ym: str) -> dict:
             if d == ym:
                 s += float(r[pkey]); n += 1
         out[lane] = {"n": n, "pnl_krw": round(s)}
+    out["t1"] = t1_month(ym, _read(SH / T1_LEDGER))
     return out
 
 
@@ -97,7 +125,7 @@ def main(argv: list[str]) -> int:
     for ex in ("NASD", "NYSE", "AMEX"):           # 공란("")은 NASD와 같은 값 — 중복이라 제외(09-24 실측)
         us_rows += kis_api.inquire_period_profit_us(tok_us, d0, d1, exchange_code=ex, max_pages=30)["rows"]
     rep = {"month": ym, "range": [d0, d1], "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-           "broker": summarize_broker(kr["rows"], us_rows), "lanes": lane_closes(ym)}
+           "broker": summarize_broker(kr["rows"], dedupe_us_rows(us_rows)), "lanes": lane_closes(ym)}
     try:
         from daily_ops_report import account_total_krw
         snap = json.loads((ROOT / "state" / "live_broker_truth_snapshot.json").read_text(encoding="utf-8"))
@@ -117,6 +145,11 @@ def main(argv: list[str]) -> int:
              f"- 계좌 총자산(조회 시점): {rep['account_total_krw_now']:,}원" if rep.get("account_total_krw_now") else "- 계좌 총자산: 스냅샷 없음",
              "", "| 레인 | 마감 건수 | 원장 손익 |", "|---|---:|---:|"]
     lines += [f"| {k} | {v['n']} | {v['pnl_krw']:,} |" for k, v in rep["lanes"].items()]
+    t1 = rep["lanes"]["t1"]
+    lines += [f"- T1 {x['ticker']} {x['entry_session']}→{x['exit_session']} {x['qty']}주 원화 "
+              + (f"{x['pnl_krw']:,}" if x.get("pnl_krw") is not None else "산출 실패")
+              + f" ({x['source']}" + (f", 원본 {x['pnl_krw_original']:,}" if x.get("pnl_krw_original") is not None
+                                      and x["source"] == "pnl_correction" else "") + ")" for x in t1["items"]]
     lines += ["", "종목별(실현):"] + [f"- {k}: {v:,}" for k, v in b["by_ticker"].items()]
     (OUT / f"{ym}.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines[:4]))
