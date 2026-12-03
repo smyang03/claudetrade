@@ -958,7 +958,12 @@ def _attach_hashkey(headers: dict, body, token, market: str = "KR") -> dict:
     """주문 헤더에 hashkey를 붙이되, 발급이 실패하면 hashkey 없이 보낸다(2026-11-24).
     KIS 공식 예제(kis_auth.py)는 hashkey를 "필수 사항아님, 생략가능"으로 둔다. 11-24 /uapi/hashkey가 HTTP 500·빈 본문을
     돌려줘 주문이 전송 전에 죽었다(캐너리 매수 미접수·예약 매수 실패). hashkey 단계 실패는 주문 미전송이 확실하므로
-    주문 자체를 막을 이유가 없다."""
+    주문 자체를 막을 이유가 없다.
+    12-03: 기본은 발급 호출 자체를 하지 않는다(KIS_ORDER_HASHKEY=true일 때만 시도). 11-24 이후 /uapi/hashkey는 매번 500을
+    돌려줬고(최대 10초 대기 + 경고), 무해시 주문은 KR·US·예약 모두 접수·체결됐다(STLA·VRRM·LBTYA MOO, 캐너리 예약)."""
+    if str(os.getenv("KIS_ORDER_HASHKEY", "false")).strip().lower() not in ("1", "true", "yes", "on"):
+        headers.pop("hashkey", None)
+        return headers
     try:
         headers["hashkey"] = get_hashkey(body, token, market=market)
     except Exception as exc:  # noqa: BLE001
@@ -5068,26 +5073,46 @@ def get_kr_orderbook_snapshot(token: str, ticker: str) -> dict:
         return _market_data_degraded(ticker, "kis_orderbook", str(exc), missing_fields=["orderbook"])
 
 
-def get_kr_vi_state(token: str, ticker: str) -> dict:
+KR_VI_TR_ID = "FHPST01390000"   # 변동성완화장치(VI) 현황[v1_국내주식-055] — 공식 예제 inquire_vi_status
+
+
+def get_kr_vi_state(token: str, ticker: str, session_date: str | None = None) -> dict:
+    """종목의 당일 VI 상태. 12-03 수리: 전에는 없는 TR(FHKST01390000, rt_cd 1 'OPSQ0002 없는 서비스 코드')을 불러
+    output이 비어도 rt_cd를 안 봐서 매번 data_quality=OK·vi_active=False(= VI 안전)로 돌려줬다(12-03 실측).
+    공식 TR·필수 파라미터로 당일 VI 발동 목록을 종목 필터로 받고, 가장 늦은 발동 행이 해제 전(vi_cls_code Y 또는
+    해제시각 없음)이면 발동 중으로 본다. 당일 발동 이력이 없으면 정상(발동 아님). 업무 오류(rt_cd≠0)는 degraded."""
     try:
+        code = str(ticker or "").strip()
+        day = session_date or (datetime.utcnow() + timedelta(hours=9)).strftime("%Y%m%d")
         payload = _kis_market_data_get(
             token=token,
             market="KR",
             path="/uapi/domestic-stock/v1/quotations/inquire-vi-status",
-            tr_id="FHKST01390000",
-            params={"FID_COND_MRKT_DIV_CODE": "J", "FID_INPUT_ISCD": ticker},
+            tr_id=KR_VI_TR_ID,
+            params={"FID_DIV_CLS_CODE": "0", "FID_COND_SCR_DIV_CODE": "20139", "FID_MRKT_CLS_CODE": "0",
+                    "FID_INPUT_ISCD": code, "FID_RANK_SORT_CLS_CODE": "0", "FID_INPUT_DATE_1": day,
+                    "FID_TRGT_CLS_CODE": "", "FID_TRGT_EXLS_CLS_CODE": ""},
             timeout_env="KR_VI_TIMEOUT_SEC",
             retry_env="KR_VI_MAX_RETRIES",
             backoff_env="KR_VI_RETRY_BACKOFF_SEC",
         )
-        out = payload.get("output") or payload.get("output1") or {}
-        vi_type = str(out.get("vi_cls_code") or out.get("vi_type") or "").strip()
-        trigger = out.get("vi_trg_prc") or out.get("vi_trigger_price") or None
+        if str(payload.get("rt_cd", "0")) != "0":
+            raise RuntimeError(f"VI 조회 업무 오류 {payload.get('msg_cd')} {payload.get('msg1')}")
+        out = payload.get("output")
+        rows = out if isinstance(out, list) else ([out] if isinstance(out, dict) and out else [])
+        rows = [r for r in rows if str(r.get("mksc_shrn_iscd") or "").strip() == code]
+        last = max(rows, key=lambda r: str(r.get("cntg_vi_hour") or "")) if rows else {}
+        vi_type = str(last.get("vi_cls_code") or "").strip().upper()
+        released = bool(str(last.get("vi_cncl_hour") or "").strip())
+        active = bool(last) and (vi_type == "Y" or not released)
+        trigger = last.get("vi_prc") or None
         return {
             "ticker": ticker,
-            "vi_active": bool(vi_type and vi_type not in {"0", "N", "NONE"}),
+            "vi_active": active,
             "vi_type": vi_type,
-            "vi_trigger_price": float(trigger) if trigger not in (None, "") else None,
+            "vi_kind": str(last.get("vi_kind_code") or ""),
+            "vi_count_today": int(float(last.get("vi_count") or 0)) if last else 0,
+            "vi_trigger_price": float(trigger) if trigger not in (None, "", "0") else None,
             "observed_at": datetime.now().isoformat(timespec="seconds"),
             "source": "kis_vi",
             "data_quality": "OK",
