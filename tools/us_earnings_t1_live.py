@@ -341,7 +341,8 @@ def cmd_buy(dry: bool) -> int:
                   "ref_price": p["ref_price"], "order_no": res.get("order_no", ""), "success": res.get("success"),
                   "state": state, "msg": res.get("msg", ""), "at": _now_iso()}]
                 + ([{"kind": "position", "ticker": p["ticker"], "status": "OPEN", "entry_session": today,
-                     "qty": p["qty"], "cost_krw": p["cost_krw"], "source": SOURCE, "order_state": state, "at": _now_iso()}]
+                     "qty": p["qty"], "cost_krw": p["cost_krw"], "close_a": p["close_a"], "fx_order": round(fx, 4),
+                     "source": SOURCE, "order_state": state, "at": _now_iso()}]
                    if state != "rejected" else []))          # unknown도 OPEN(리뷰 H3)
         if state == "unknown":
             print(f"  ⚠️ {p['ticker']} 주문 접수 여부 불명 — 브로커 확인 필요: {res.get('msg')}")
@@ -413,16 +414,61 @@ def _usdkrw_or_none() -> float | None:
         return None
 
 
-def _close_krw(p: dict, filled: int, px: float) -> dict:
-    """청산 원화 손익(12-02 운영자 "진행해" — 회계 대조에서 청산 행에 원화·환율·수수료가 없던 결함).
-    진입 환율은 체결 기록 때 남긴 fx_entry, 없으면(12-02 이전 포지션) cost_krw ÷ (주수 × 체결가) 근사.
-    pnl_krw = 원화 회수 − 원화 투입 − 수수료(편도 FEE_ONE_WAY 양쪽, 추정). 실패하면 None — 기록은 막지 않는다."""
-    ep = float(p.get("entry_price") or 0)
-    fx0, src = p.get("fx_entry"), "fill"
+def _usdkrw_on(day: str) -> float | None:
+    """진입 세션(ET 날짜)의 KRW=X 종가 — 매수 시 _usdkrw()와 같은 소스."""
+    try:
+        import yfinance as yf
+        d = datetime.strptime(day, "%Y-%m-%d")
+        fx = yf.download("KRW=X", start=(d - timedelta(days=7)).strftime("%Y-%m-%d"),
+                         end=(d + timedelta(days=1)).strftime("%Y-%m-%d"), progress=False, auto_adjust=True)
+        v = fx["Close"].dropna().values.ravel()
+        return float(v[-1]) if len(v) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _signal_close_a(ticker: str, session: str) -> float | None:
+    for r in reversed(_read(SHADOW)):
+        if r.get("kind") == "signal" and r.get("session") == session and str(r.get("ticker")).upper() == ticker \
+                and r.get("close_a"):
+            return float(r["close_a"])
+    return None
+
+
+def _entry_fx(p: dict) -> tuple[float | None, str]:
+    """진입 환율과 출처(12-04 커맨드센터 — cost_krw ÷ (주수 × 체결가) 역산이 실제보다 최대 145원 낮아 원화 손익이 왜곡됐다).
+    cost_krw는 주수 × 전일종가(close_a) × 매수 시 환율로 계산됐으므로, 체결가가 아니라 close_a로 나눠야 매수 시 환율이 복원된다.
+    우선순위: ① 체결 확인 때 기록한 fx_entry ② 매수 시 기록한 fx_order ③ cost_krw ÷ (주수 × close_a)(close_a는 행 또는 쉐도우 signal)
+    ④ 진입 세션 KRW=X 종가 ⑤ cost_krw ÷ (주수 × 체결가) — 최후, 오차 큼(경고).
+    KIS 체결 환율은 현재 쓰는 체결조회(inquire_ccnl_us) 응답에 없어 쓰지 않는다."""
+    if p.get("fx_entry"):
+        return float(p["fx_entry"]), "fill"
+    if p.get("fx_order"):
+        return float(p["fx_order"]), "order"
     n0 = int(p.get("qty") or p.get("filled_qty") or 0)                  # cost_krw는 주문 주수(qty) 기준으로 계산됐다
-    if not fx0 and p.get("cost_krw") and n0 and ep:
-        fx0, src = float(p["cost_krw"]) / (n0 * ep), "cost_krw_approx"
-    fx1 = _usdkrw_or_none()
+    cost = float(p.get("cost_krw") or 0)
+    ca = p.get("close_a") or (_signal_close_a(str(p.get("ticker", "")).upper(), str(p.get("entry_session", "")))
+                              if p.get("entry_session") else None)
+    if cost and n0 and ca:
+        return cost / (n0 * float(ca)), "order_from_cost"
+    if p.get("entry_session"):
+        fx = _usdkrw_on(str(p["entry_session"]))
+        if fx:
+            return fx, "entry_day_close"
+    ep = float(p.get("entry_price") or 0)
+    if cost and n0 and ep:
+        print(f"  ⚠️ {p.get('ticker')} 진입 환율 근사(cost_krw÷체결가) — 오차 큼")
+        return cost / (n0 * ep), "cost_krw_approx"
+    return None, ""
+
+
+def _close_krw(p: dict, filled: int, px: float, fx1: float | None = None) -> dict:
+    """청산 원화 손익(12-02 운영자 "진행해" — 회계 대조에서 청산 행에 원화·환율·수수료가 없던 결함).
+    진입 환율은 _entry_fx 우선순위. pnl_krw = 원화 회수 − 원화 투입 − 수수료(편도 FEE_ONE_WAY 양쪽, 추정).
+    실패하면 None — 기록은 막지 않는다."""
+    ep = float(p.get("entry_price") or 0)
+    fx0, src = _entry_fx(p)
+    fx1 = fx1 if fx1 is not None else _usdkrw_or_none()
     if not (ep and fx0 and fx1):
         return {"fx_exit": fx1, "pnl_krw": None}
     krw_in, krw_out = filled * ep * float(fx0), filled * px * fx1
@@ -483,6 +529,41 @@ def cmd_reconcile() -> int:
     return 0
 
 
+def cmd_fx_correct(dry: bool) -> int:
+    """12-04: 근사 진입 환율(cost_krw_approx)로 기록된 CLOSED 행의 원화 손익 보정. 원장 원본은 건드리지 않고
+    kind=pnl_correction 행을 덧붙인다(같은 티커·진입 세션에 이미 있으면 건너뜀). 청산 환율은 원 행의 fx_exit 그대로."""
+    rows = _read(LEDGER)
+    done = {(r.get("ticker"), r.get("entry_session")) for r in rows if r.get("kind") == "pnl_correction"}
+    out = []
+    for p in rows:
+        if not (p.get("kind") == "position" and p.get("status") == "CLOSED" and p.get("fx_entry_source") == "cost_krw_approx"
+                and p.get("exit_price") and p.get("fx_exit") and p.get("pnl_usd") is not None):
+            continue
+        key = (p["ticker"], p.get("entry_session"))
+        if key in done:
+            continue
+        ep, px = float(p["entry_price"]), float(p["exit_price"])
+        filled = round(float(p["pnl_usd"]) / (px - ep)) if px != ep else int(p.get("qty") or 0)
+        base = {k: v for k, v in p.items() if k not in ("fx_entry_used", "fx_entry_source")}
+        c = _close_krw(base, filled, px, fx1=float(p["fx_exit"]))
+        if c.get("pnl_krw") is None or c.get("fx_entry_source") == "cost_krw_approx":
+            print(f"  {p['ticker']} 보정 불가(진입 환율 출처 없음)"); continue
+        out.append({"kind": "pnl_correction", "ticker": p["ticker"], "entry_session": p.get("entry_session"),
+                    "filled_qty": filled, "fx_entry_original": p.get("fx_entry_used"),
+                    "fx_entry_corrected": c["fx_entry_used"], "fx_entry_corrected_source": c["fx_entry_source"],
+                    "fx_exit": c["fx_exit"], "fee_krw_est_corrected": c["fee_krw_est"],
+                    "fx_pnl_krw_corrected": c["fx_pnl_krw"], "pnl_krw_original": p.get("pnl_krw"),
+                    "pnl_krw_corrected": c["pnl_krw"], "at": _now_iso()})
+        done.add(key)
+        print(f"  {p['ticker']} 진입 환율 {p.get('fx_entry_used')} → {c['fx_entry_used']}({c['fx_entry_source']}), "
+              f"원화 손익 {p.get('pnl_krw'):,} → {c['pnl_krw']:,}")
+    if not out:
+        print("[T1 live] 보정할 청산 행 없음"); return 0
+    if not dry:
+        _append(out)
+    return 0
+
+
 from live_lane_common import slip_line, slip_stats  # noqa: E402,F401 — 11-17 레인 공통으로 옮김(카나리아와 공유)
 
 
@@ -499,11 +580,11 @@ def cmd_status() -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["buy", "sell", "reconcile", "status"])
+    ap.add_argument("cmd", choices=["buy", "sell", "reconcile", "status", "fx-correct"])
     ap.add_argument("--dry", action="store_true")
     a = ap.parse_args()
     return {"buy": lambda: cmd_buy(a.dry), "sell": lambda: cmd_sell(a.dry),
-            "reconcile": cmd_reconcile, "status": cmd_status}[a.cmd]()
+            "reconcile": cmd_reconcile, "status": cmd_status, "fx-correct": lambda: cmd_fx_correct(a.dry)}[a.cmd]()
 
 
 if __name__ == "__main__":

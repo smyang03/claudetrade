@@ -82,7 +82,11 @@ def test_reconcile_sell_writes_krw_fields(tmp_path, monkeypatch):
                                "qty": 25, "filled_qty": 25, "entry_price": 8.36, "cost_krw": 300000}) + "\n"
                    + json.dumps({"kind": "order", "session": "2026-12-02", "ticker": "LBTYA", "side": "sell", "qty": 25,
                                  "order_no": "9", "success": True, "at": "2026-12-02T14:20:00+00:00"}) + "\n", encoding="utf-8")
+    sh = tmp_path / "sh.jsonl"
+    sh.write_text(json.dumps({"kind": "signal", "session": "2026-11-03", "ticker": "LBTYA", "close_a": 8.0}) + "\n",
+                  encoding="utf-8")
     monkeypatch.setattr(T, "LEDGER", led)
+    monkeypatch.setattr(T, "SHADOW", sh)
     monkeypatch.setattr(T, "_today_et", lambda: "2026-12-03")
     monkeypatch.setattr(T, "_usdkrw", lambda: 1450.0)
 
@@ -97,4 +101,49 @@ def test_reconcile_sell_writes_krw_fields(tmp_path, monkeypatch):
     assert T.cmd_reconcile() == 0
     pos = [json.loads(x) for x in led.read_text(encoding="utf-8").splitlines()][-1]
     assert pos["status"] == "CLOSED" and pos["close_reason"] == "moo_exit" and pos["fx_exit"] == 1450.0
-    assert isinstance(pos["pnl_krw"], int) and pos["fx_entry_source"] == "cost_krw_approx"
+    # 12-04: cost_krw는 전일종가(close_a) 기준 — 체결가가 아니라 close_a로 나눠야 매수 시 환율(300000/(25×8)=1500)
+    assert isinstance(pos["pnl_krw"], int) and pos["fx_entry_source"] == "order_from_cost" and pos["fx_entry_used"] == 1500.0
+
+
+def test_entry_fx_priority(tmp_path, monkeypatch):
+    """12-04 커맨드센터: ① fill ② fx_order ③ cost_krw÷(주수×close_a) ④ 진입일 KRW=X ⑤ cost_krw÷(주수×체결가)."""
+    sh = tmp_path / "sh.jsonl"
+    sh.write_text("", encoding="utf-8")
+    monkeypatch.setattr(T, "SHADOW", sh)
+    monkeypatch.setattr(T, "_usdkrw_on", lambda d: 1340.0)
+    base = {"ticker": "X", "entry_session": "2026-11-04", "qty": 24, "entry_price": 9.41, "cost_krw": 275027}
+    assert T._entry_fx({**base, "fx_entry": 1350.0, "fx_order": 1338.0}) == (1350.0, "fill")
+    assert T._entry_fx({**base, "fx_order": 1338.0}) == (1338.0, "order")
+    fx, src = T._entry_fx({**base, "close_a": 8.56})
+    assert src == "order_from_cost" and abs(fx - 275027 / (24 * 8.56)) < 1e-9          # NVTS 실측 1338.72
+    assert T._entry_fx(base) == (1340.0, "entry_day_close")
+    monkeypatch.setattr(T, "_usdkrw_on", lambda d: None)
+    fx, src = T._entry_fx(base)
+    assert src == "cost_krw_approx" and round(fx, 1) == 1217.8                           # 옛 근사(오차 −121원)
+
+
+def test_fx_correct_appends_correction_without_touching_original(tmp_path, monkeypatch):
+    closed = {"kind": "position", "ticker": "NVTS", "status": "CLOSED", "entry_session": "2026-11-04", "qty": 24,
+              "cost_krw": 275027, "filled_qty": 0, "entry_price": 9.41, "exit_price": 8.33, "gross_ret": -0.1148,
+              "fx_entry_used": 1217.8, "fx_entry_source": "cost_krw_approx", "fx_exit": 1319.28, "pnl_usd": -25.92,
+              "fee_krw_est": 1347, "fx_pnl_krw": 20289, "pnl_krw": -12623}
+    led = tmp_path / "led.jsonl"
+    led.write_text(json.dumps(closed) + "\n", encoding="utf-8")
+    sh = tmp_path / "sh.jsonl"
+    sh.write_text(json.dumps({"kind": "signal", "session": "2026-11-04", "ticker": "NVTS", "close_a": 8.56}) + "\n",
+                  encoding="utf-8")
+    monkeypatch.setattr(T, "LEDGER", led)
+    monkeypatch.setattr(T, "SHADOW", sh)
+    monkeypatch.setattr(T, "_usdkrw", lambda: (_ for _ in ()).throw(AssertionError("청산 환율은 원 행 값")))
+    assert T.cmd_fx_correct(dry=False) == 0
+    rows = [json.loads(x) for x in led.read_text(encoding="utf-8").splitlines()]
+    assert rows[0] == closed and len(rows) == 2
+    c = rows[1]
+    fx0 = 275027 / (24 * 8.56)
+    krw_in, krw_out = 24 * 9.41 * fx0, 24 * 8.33 * 1319.28
+    assert c["kind"] == "pnl_correction" and c["filled_qty"] == 24 and c["fx_entry_corrected_source"] == "order_from_cost"
+    assert c["pnl_krw_original"] == -12623
+    assert c["pnl_krw_corrected"] == round(krw_out - krw_in - (krw_in + krw_out) * T.FEE_ONE_WAY)
+    assert T.cmd_fx_correct(dry=False) == 0                                              # 멱등
+    assert len(led.read_text(encoding="utf-8").splitlines()) == 2
+    assert T._positions()["NVTS"] == closed                                              # manifest 복원 행 불변
