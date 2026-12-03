@@ -2976,6 +2976,9 @@ def _normalize_kr_daily_ccld_row(row: dict) -> dict:
     }
 
 
+DAILY_CCLD_RECHECK_SEC = 0.6
+
+
 def inquire_daily_ccld_kr(token: str,
                           start_date: str = None,
                           end_date: str = None,
@@ -2989,12 +2992,10 @@ def inquire_daily_ccld_kr(token: str,
     if end_date is None:
         end_date = start_date
 
-    # 공식 examples_user 기준 최신 TR ID를 먼저 사용하고, 레거시 샘플 TR ID로 한 번 더 시도한다.
-    tr_ids = (
-        ("VTTC0081R", "VTTC8001R")
-        if IS_PAPER
-        else ("TTTC0081R", "TTTC8001R")
-    )
+    # 12-03 개정(커맨드센터 A안): 레거시 TR(TTTC8001R/VTTC8001R) fallback 제거 — 공식 저장소에 없고, 로그상 fallback 4회가
+    # 전부 1차 TR과 같은 서버·네트워크 장애로 함께 실패했다(독립 성공 0). 대신 같은 공식 TR을 짧게 쉬고 1회만 더 부른다.
+    # 호출·대기 상한은 기존 이하: 기존 2패스×KIS_QUERY_RETRY(기본 3) = 6회·대기 3.6초 → 3회+1회 = 4회·대기 2.4초.
+    tr_id = "VTTC0081R" if IS_PAPER else "TTTC0081R"
 
     params = {
         "CANO": acnt_no,
@@ -3014,30 +3015,31 @@ def inquire_daily_ccld_kr(token: str,
         "EXCG_ID_DVSN_CD": "KRX",
     }
 
-    last_error = None
-    for tr_id in tr_ids:
-        headers = _headers(token, tr_id)
-        headers["custtype"] = "P"
+    headers = _headers(token, tr_id)
+    headers["custtype"] = "P"
 
-        def _fetch():
-            resp = _kis_get(
-                f"{BASE_URL}/uapi/domestic-stock/v1/trading/inquire-daily-ccld",
-                headers=headers,
-                params=params,
-                timeout=15,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            _require_kis_success(data, "국내 주문체결조회")
-            return [_normalize_kr_daily_ccld_row(row) for row in data.get("output1", [])]
+    def _fetch():
+        resp = _kis_get(
+            f"{BASE_URL}/uapi/domestic-stock/v1/trading/inquire-daily-ccld",
+            headers=headers,
+            params=params,
+            timeout=15,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        _require_kis_success(data, "국내 주문체결조회")
+        return [_normalize_kr_daily_ccld_row(row) for row in data.get("output1", [])]
 
-        try:
-            return _retry_kis(f"KR daily ccld {tr_id}", _fetch)
-        except Exception as e:
-            last_error = e
-            log.warning(f"[KIS] 국내 주문체결조회 TR fallback {tr_id} 실패: {e}")
-
-    raise last_error
+    try:
+        return _retry_kis(f"KR daily ccld {tr_id}", _fetch)
+    except Exception as e:
+        log.warning(f"[KIS] 국내 주문체결조회 {tr_id} 실패 — {DAILY_CCLD_RECHECK_SEC}초 뒤 1회 재조회: {e}")
+    time.sleep(DAILY_CCLD_RECHECK_SEC)
+    try:
+        return _fetch()
+    except Exception as e:
+        log.warning(f"[KIS] 국내 주문체결조회 {tr_id} 재조회 실패: {e}")
+        raise
 
 
 def get_order_fill_kr(token: str, order_no: str, ticker: str = "", trade_date: str = None) -> Optional[dict]:
