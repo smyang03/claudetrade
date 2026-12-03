@@ -3767,8 +3767,12 @@ def _resv_output(data: dict) -> dict:
     return {str(k).lower(): v for k, v in (out or {}).items()}
 
 
-def place_reserved_order_kr(ticker, qty, price, side, token, end_date: str = "") -> dict:
+KR_RESV_COND_LIMIT = "02"   # 조건부지정가 — 장중 지정가, 미체결분은 장 마감 동시호가에서 시장가로 전환(공식 예제 order_resv 코드표)
+
+
+def place_reserved_order_kr(ticker, qty, price, side, token, end_date: str = "", ord_dvsn_cd: str | None = None) -> dict:
     """국내 예약주문 접수. price 0 → 시장가. end_date(YYYYMMDD) 입력 시 기간예약주문(미체결분 매 영업일 재전송).
+    ord_dvsn_cd=KR_RESV_COND_LIMIT("02")면 조건부지정가(가격 필수) — 미지정이면 기존과 같은 본문(01/00).
     반환 {success, msg, rsvn_seq, market, side, ticker, qty, price, price_type, raw}. 접수 창 밖이면 브로커가 거부한다."""
     if IS_PAPER:
         raise RuntimeError("KR 예약주문은 모의투자를 지원하지 않는다")
@@ -3778,6 +3782,8 @@ def place_reserved_order_kr(ticker, qty, price, side, token, end_date: str = "")
         raise ValueError(f"KR 예약주문 수량 오류: {qty!r}")
     if side not in ("buy", "sell"):
         raise ValueError(f"KR 예약주문 side 오류: {side!r}")
+    if ord_dvsn_cd is not None and (ord_dvsn_cd != KR_RESV_COND_LIMIT or price_i <= 0):
+        raise ValueError(f"KR 예약주문 주문구분 오류: {ord_dvsn_cd!r}(조건부지정가 '02'만, 가격 > 0) price={price!r}")
     acnt_no, acnt_prdt = ACCOUNT_NO.split("-")
     body = {
         "CANO": acnt_no,
@@ -3786,7 +3792,7 @@ def place_reserved_order_kr(ticker, qty, price, side, token, end_date: str = "")
         "ORD_QTY": str(qty_i),
         "ORD_UNPR": "0" if price_i == 0 else str(price_i),
         "SLL_BUY_DVSN_CD": "01" if side == "sell" else "02",
-        "ORD_DVSN_CD": "01" if price_i == 0 else "00",
+        "ORD_DVSN_CD": ord_dvsn_cd or ("01" if price_i == 0 else "00"),
         "ORD_OBJT_CBLC_DVSN_CD": "10",          # 현금
         "LOAN_DT": "",
         "RSVN_ORD_END_DT": str(end_date or ""),

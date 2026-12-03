@@ -18,6 +18,7 @@
 """
 from __future__ import annotations
 
+import math
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
 
@@ -183,10 +184,10 @@ def place_buy_with_recheck(kis: Any, token: Any, ticker: str, qty: int, *, sessi
     return {**res, "msg": f"{first}; not_found_after_recheck(재제출 안 함)"[:240]}
 
 
-def reserve_safely(kis: Any, ticker: str, qty: int, price: float, side: str, token: Any) -> dict:
-    """예약주문 접수 — place_safely와 같은 계약(예외 → success None)."""
+def reserve_safely(kis: Any, ticker: str, qty: int, price: float, side: str, token: Any, **kw) -> dict:
+    """예약주문 접수 — place_safely와 같은 계약(예외 → success None). kw는 그대로 넘긴다(조건부지정가 ord_dvsn_cd)."""
     try:
-        res = kis.place_reserved_order_kr(ticker, qty, price, side, token)
+        res = kis.place_reserved_order_kr(ticker, qty, price, side, token, **kw)
         return res if isinstance(res, dict) else {"success": None, "msg": f"unexpected:{type(res).__name__}"}
     except Exception as exc:  # noqa: BLE001
         return {"success": None, "rsvn_seq": "", "msg": f"unknown:{type(exc).__name__}:{str(exc)[:160]}"}
@@ -271,6 +272,54 @@ def reserve_exit_rows(kis: Any, token: Any, rows: list[dict], ticker: str, qty: 
            "placed_session": now.date().isoformat(), "target_session": target,
            "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
     return [row], f"{ticker} x{qty} {target} 시가 매도 예약 {state} seq={row['rsvn_seq'] or '-'} {row['msg']}"
+
+
+def kr_tick(price: float) -> int:
+    """KRX 호가단위(2023-01 개편 이후 코스피·코스닥 공통)."""
+    p = float(price or 0)
+    for hi, t in ((2_000, 1), (5_000, 5), (20_000, 10), (50_000, 50), (200_000, 100), (500_000, 500)):
+        if p < hi:
+            return t
+    return 1_000
+
+
+def kr_upper_limit_floor(base_close: float) -> int:
+    """기준가(전일 종가) × 1.3을 그 가격대 호가단위로 내림 — 실제 상한가 이하가 보장되는 가장 높은 호가.
+    권리락·액면변경 등으로 기준가가 다르면 실제 상한가를 넘을 수 있고 그 주문은 거부된다(호출 측은 거부를 정상 경로로 본다)."""
+    raw = float(base_close or 0) * 1.3
+    if raw <= 0:
+        return 0
+    t = kr_tick(raw)
+    return int(math.floor(raw / t) * t)
+
+
+def reserve_close_cond_rows(kis: Any, token: Any, rows: list[dict], ticker: str, qty: int, base_close: float, *,
+                            now: datetime | None = None, dry: bool = False) -> tuple[list[dict], str]:
+    """다음 영업일 **종가** 매도 예약(12-03, L7): 조건부지정가(02)로 상한가 근처 호가에 예약 → 처리일 장 시작 전 전송,
+    장중엔 그 호가에 닿을 때만 체결되고 미체결분은 장 마감 동시호가에서 시장가로 전환된다. 15:20 PC 실행 없이 종가 체결.
+    (추가할 원장 행, 사유). 창 밖·이미 예약·수량 0·기준가 없음이면 빈 리스트."""
+    now = _now_kst(now)
+    if int(qty or 0) < 1:
+        return [], "수량 0"
+    ok, why = kr_resv_window(now)
+    if not ok:
+        return [], why
+    price = kr_upper_limit_floor(base_close)
+    if price <= 0:
+        return [], "기준가 없음"
+    target = resv_target_session(now).isoformat()
+    if active_resv(rows, ticker, target):
+        return [], f"{target} 예약 이미 있음"
+    if dry:
+        return [], f"(dry) {ticker} x{qty} {target} 종가 매도 예약(조건부지정가 {price:,})"
+    res = reserve_safely(kis, ticker, int(qty), price, "sell", token, ord_dvsn_cd="02")
+    state = order_state(res)
+    row = {"kind": "resv_order", "ticker": ticker, "side": "sell", "qty": int(qty), "rsvn_seq": str(res.get("rsvn_seq") or ""),
+           "success": res.get("success"), "state": state, "msg": str(res.get("msg") or "")[:200],
+           "placed_session": now.date().isoformat(), "target_session": target,
+           "ord_dvsn_cd": "02", "price": price, "purpose": "close_cond",
+           "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    return [row], f"{ticker} x{qty} {target} 종가 매도 예약(조건부지정가 {price:,}) {state} seq={row['rsvn_seq'] or '-'} {row['msg']}"
 
 
 def classify_resv_row(row: dict | None) -> tuple[str, str]:

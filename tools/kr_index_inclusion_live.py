@@ -24,6 +24,9 @@ ticker, name, action=add/delete, source_url)이 들어가면 다음 거래일 08
              청산 세션이 지났는데 OPEN이면(늦은 실행) 장중 아무 때나 시장가로 판다.
   reconcile  장 마감 후(KST 16:15). 체결 확인·손익 기록. 청산 세션을 넘긴 OPEN은 다음 시가 예약매도(A1).
   status     원장 요약 · 다음 회차 일정.
+  resv-close (12-03, opt-in — 예약작업 미등록) 청산 세션 전날 저녁 15:40~. 조건부지정가(02) 종가 매도 예약 → 15:20 PC 실행 없이 종가.
+  absorb     (12-03, opt-in) 청산 세션 아침 08:4x. 전송된 종가 예약의 주문번호를 봇 KR session_open(08:50) 전에 원장에 남긴다.
+             sell(15:20)은 그대로 남아 예약 주문이 죽었으면(거부·취소·조회 없음) 시장가로 판다.
 원장: data/shadow/kr_index_inclusion_live.jsonl — risk_manager.kr_index_inclusion_manifest()가 봇 귀속 복원에 쓴다.
 """
 from __future__ import annotations
@@ -40,7 +43,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 from live_lane_common import (KST as _KST, kr_order_window, kr_wait_for_delayed_open, live_sell_order_exists, order_state,  # noqa: E402
-                              place_safely, reserve_exit_rows, kr_resv_window, resolve_unknown_order_rows,
+                              place_safely, reserve_exit_rows, reserve_close_cond_rows, resv_target_session,
+                              kr_resv_window, resolve_unknown_order_rows,
                               fill_pending, holdings_shortfall,
                               safe_cash_krw, unresolved_unknown_orders, absorb_transmitted_resv_rows,
                               resv_rows_to_absorb)
@@ -363,6 +367,110 @@ def due_sells(rows: list[dict], today: date) -> list[dict]:
             and str(p.get("exit_session") or "9999") <= today.isoformat()]
 
 
+def close_cond_order(rows: list[dict], session: str, ticker: str) -> dict | None:
+    """그 세션의 매도 order 행 중 조건부지정가 종가 예약(resv_order purpose=close_cond)이 전송돼 흡수된 것."""
+    seqs = {str(r.get("rsvn_seq") or "") for r in rows if r.get("kind") == "resv_order" and r.get("purpose") == "close_cond"
+            and r.get("ticker") == ticker and r.get("target_session") == session and r.get("rsvn_seq")}
+    hit = None
+    for r in rows:
+        if (r.get("kind") == "order" and r.get("side") == "sell" and r.get("session") == session and r.get("ticker") == ticker
+                and r.get("via") == "resv" and str(r.get("rsvn_seq") or "") in seqs):
+            hit = r
+    return hit
+
+
+def cond_order_alive(kis, token, cond: dict, pos_qty: int, today: date) -> tuple[bool, int, str]:
+    """조건부지정가 주문이 브로커에 살아 있나(미체결 잔량 있음) 또는 다 체결됐나. (살아 있음, 지금 팔 수량, 사유).
+    조회 실패·행 없음·거부·취소면 죽은 것으로 보고 남은 수량을 판다 — 살아 있는데 또 내면 매도가능수량 부족으로 거부될 뿐이고,
+    놓치면 종가를 잃는다(12-03 판정: 돈이 마지막 이틀에 있다)."""
+    try:
+        f = kis.get_order_fill_kr(token, cond.get("order_no", ""), cond.get("ticker", ""), today.strftime("%Y%m%d"))
+    except Exception as exc:  # noqa: BLE001
+        return False, pos_qty, f"조회 실패({type(exc).__name__}) — 시장가로 판다"
+    if not f:
+        return False, pos_qty, "조회에 없음 — 시장가로 판다"
+    st = str(f.get("order_status") or "")
+    filled = int(f.get("filled_qty") or 0)
+    if st in ("open", "partial_open"):
+        return True, 0, f"살아 있음({st}, 체결 {filled}) — 장 마감 시장가 전환에 맡김"
+    if st == "filled" or filled >= pos_qty:
+        return True, 0, f"체결 완료({filled}주)"
+    return False, max(pos_qty - filled, 0), f"{st or '상태 불명'}(체결 {filled}) — 남은 {max(pos_qty - filled, 0)}주 시장가"
+
+
+def _last_close_before(ticker: str, target: date) -> tuple[str, float] | None:
+    from buyback_shadow import naver_daily
+    bars = naver_daily(ticker, count=10)
+    ds = [d for d in sorted(bars) if d < target.isoformat()]
+    return (ds[-1], float(bars[ds[-1]][3])) if ds else None
+
+
+def cmd_resv_close(dry: bool) -> int:
+    """청산 세션 전날 저녁(15:40~): 다음 영업일이 청산 세션인 보유를 조건부지정가 종가 매도로 예약(12-03, opt-in).
+    15:20 sell 작업은 그대로 남아 예약이 거부·취소됐을 때 시장가로 판다."""
+    from buyback_shadow import kr_prev_or_same
+    now = datetime.now(_KST)
+    ok, why = kr_resv_window(now)
+    if not ok:
+        print(f"[idx-incl] {why} — 종가 예약 안 함"); return 0
+    target = resv_target_session(now)
+    rows = _read(LEDGER)
+    due = [p for p in _positions(rows).values() if p.get("status") == "OPEN" and p.get("filled_qty")
+           and p.get("exit_session") == target.isoformat()]
+    if not due:
+        print(f"[idx-incl] {target} 청산 보유 없음 — 종가 예약 없음"); return 0
+    base_day = kr_prev_or_same(target - timedelta(days=1)).isoformat()
+    kis = token = None
+    bad: list[str] = []
+    for p in due:
+        tk = p["ticker"]
+        lc = _last_close_before(tk, target)
+        if not lc or lc[0] != base_day:
+            print(f"  건너뜀 {tk}: 기준가({base_day} 종가) 없음 {lc} — 15:20 시장가가 판다"); continue
+        if not dry and kis is None:
+            kis, token = _kis()
+        new, msg = reserve_close_cond_rows(kis, token, rows, tk, int(p["filled_qty"]), lc[1], now=now, dry=dry)
+        print(f"[idx-incl] {msg}")
+        if new:
+            _append(new); rows = _read(LEDGER)
+            if new[0]["state"] != "ok":
+                bad.append(f"{tk} {new[0]['state']} {new[0]['msg'][:40]}")
+    if bad:
+        _alert(f"⚠️ L7 종가 매도 예약 {len(bad)}건 실패 {target} — 15:20 시장가로 판다: " + "; ".join(bad[:5]))
+    return 0
+
+
+def cmd_absorb(dry: bool, until: str = "08:49", sleep=None) -> int:
+    """오늘 전송될 종가 예약의 주문번호를 장 시작 전에 원장에 남긴다(12-03). 봇은 원장에 없는 브로커 미체결 주문을 보면
+    KR 시장을 멈춘다(order_state.record_broker_open_order → paused_markets). 봇 KR session_open(08:50) 전에 흡수해야 한다."""
+    import time as _time
+    today_s = _today().isoformat()
+    stop = datetime.strptime(until, "%H:%M").time()
+    kis = token = None
+    while True:
+        rows = _read(LEDGER)
+        todo = [r for r in resv_rows_to_absorb(rows, today_s) if r.get("purpose") == "close_cond"]
+        if not todo:
+            print("[idx-incl] 흡수할 종가 예약 없음"); return 0
+        if dry:
+            print(f"[idx-incl] (dry) 흡수 대상 {[r['ticker'] for r in todo]}"); return 0
+        if kis is None:
+            kis, token = _kis()
+        rec, notes = absorb_transmitted_resv_rows(kis, token, rows, today_s)
+        for n in notes:
+            print(f"[idx-incl] {n}")
+        if rec:
+            _append(rec)
+        left = [r for r in resv_rows_to_absorb(_read(LEDGER), today_s) if r.get("purpose") == "close_cond"]
+        if not left:
+            return 0
+        if datetime.now(_KST).time() >= stop:
+            _alert(f"⚠️ L7 종가 예약 {len(left)}건 {until}까지 전송 미확인 — 봇이 브로커 단독 주문으로 볼 수 있음: "
+                   + ", ".join(r["ticker"] for r in left[:8]))
+            return 3
+        (sleep or _time.sleep)(60)
+
+
 def cmd_sell(dry: bool) -> int:
     if not dry:
         cmd_reconcile(reserve=False)
@@ -375,11 +483,24 @@ def cmd_sell(dry: bool) -> int:
     bad: list[str] = []
     for p in due:
         tk = p["ticker"]
+        qty = int(p["filled_qty"])
         if live_sell_order_exists(rows, today.isoformat(), tk):
-            print(f"[idx-incl] {tk} 오늘 매도 이미 있음"); continue
+            cond = close_cond_order(rows, today.isoformat(), tk)
+            if cond is None:
+                print(f"[idx-incl] {tk} 오늘 매도 이미 있음"); continue
+            # 전날 저녁 조건부지정가 예약(종가 전환)이 전송된 주문 — 살아 있거나 체결됐으면 맡기고, 죽었으면(거부·취소) 지금 판다
+            if dry:
+                print(f"[idx-incl] (dry) {tk} 조건부지정가 주문 {cond.get('order_no')} 상태 확인 후 판단"); continue
+            if kis is None:
+                kis, token = _kis()
+            alive, left, why = cond_order_alive(kis, token, cond, qty, today)
+            print(f"[idx-incl] {tk} 조건부지정가 주문 {cond.get('order_no')} — {why}")
+            if alive or left < 1:
+                continue
+            qty = left
         late = p["exit_session"] < today.isoformat()
         ok, msg = kr_order_window("exit" if late else "close_auction")
-        print(f"[idx-incl] {'(dry) ' if dry else ''}{'지연 ' if late else ''}시장가 매도 {tk} x{p['filled_qty']} "
+        print(f"[idx-incl] {'(dry) ' if dry else ''}{'지연 ' if late else ''}시장가 매도 {tk} x{qty} "
               f"(회차 {p['round']}, 청산 세션 {p['exit_session']})")
         if dry:
             continue
@@ -387,12 +508,12 @@ def cmd_sell(dry: bool) -> int:
             print(f"  {msg} — 매도 보류(다음 실행 / reconcile 예약매도)"); continue
         if kis is None:
             kis, token = _kis()
-        res = place_safely(kis, tk, int(p["filled_qty"]), 0, "sell", token, market="KR")
+        res = place_safely(kis, tk, qty, 0, "sell", token, market="KR")
         _append([{"kind": "order", "session": today.isoformat(), "round": p["round"], "ticker": tk, "side": "sell",
-                  "qty": int(p["filled_qty"]), "order_no": res.get("order_no", ""), "success": res.get("success"),
+                  "qty": qty, "order_no": res.get("order_no", ""), "success": res.get("success"),
                   "state": order_state(res), "msg": str(res.get("msg") or "")[:160], "at": _now_iso()}])
         if order_state(res) != "ok":                   # 11-24 저녁: 청산 실패를 그 자리에서 알린다
-            bad.append(f"{tk} x{p['filled_qty']} {order_state(res)} {str(res.get('msg') or '')[:40]}")
+            bad.append(f"{tk} x{qty} {order_state(res)} {str(res.get('msg') or '')[:40]}")
     if bad:
         _alert(f"⚠️ L7 지수편입 청산 매도 {len(bad)}건 실패 {today}: " + "; ".join(bad[:5]))
         return 3
@@ -502,7 +623,7 @@ def cmd_status() -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["buy", "sell", "reconcile", "status"])
+    ap.add_argument("cmd", choices=["buy", "sell", "reconcile", "status", "resv-close", "absorb"])
     ap.add_argument("--dry", action="store_true")
     ap.add_argument("--late-round", default=None, help="운영자 지시 1회 지연 진입 회차(발표일 YYYY-MM-DD)")
     a = ap.parse_args()
@@ -510,7 +631,8 @@ def main() -> int:
         from net_ready import wait_dns
         wait_dns(["openapi.koreainvestment.com"], tag="idx-incl")
     return {"buy": lambda: cmd_buy(a.dry, a.late_round), "sell": lambda: cmd_sell(a.dry),
-            "reconcile": cmd_reconcile, "status": cmd_status}[a.cmd]()
+            "reconcile": cmd_reconcile, "status": cmd_status,
+            "resv-close": lambda: cmd_resv_close(a.dry), "absorb": lambda: cmd_absorb(a.dry)}[a.cmd]()
 
 
 if __name__ == "__main__":
