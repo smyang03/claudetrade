@@ -171,6 +171,7 @@ MACRO_KEYWORDS = [
 
 
 # ── Alpha Vantage 뉴스 ────────────────────────────────────────────────────────
+_AV_PREMIUM_ONLY = False
 
 @log_retry(max_retries=3, delay=15.0, logger=log)
 def fetch_av_news(ticker: str, target_date: str) -> list[dict]:
@@ -180,6 +181,9 @@ def fetch_av_news(ticker: str, target_date: str) -> list[dict]:
     """
     if not AV_KEY:
         log.debug("ALPHA_VANTAGE_KEY 없음")
+        return []
+    global _AV_PREMIUM_ONLY
+    if _AV_PREMIUM_ONLY:
         return []
 
     # 날짜 범위 (당일 전체)
@@ -202,6 +206,12 @@ def fetch_av_news(ticker: str, target_date: str) -> list[dict]:
 
     if "Note" in data or "Information" in data:
         msg = data.get("Note") or data.get("Information")
+        if "premium" in str(msg).lower():
+            # 12-05: NEWS_SENTIMENT가 유료 전용으로 바뀌어 매일 3회 재시도(45초) 후 ERROR가 찍혔다 — 재시도해도 안 풀린다.
+            # 이 프로세스에서 끄고 빈 결과(다른 뉴스 소스가 주 경로다). 한 번만 INFO.
+            _AV_PREMIUM_ONLY = True
+            log.info("AV NEWS_SENTIMENT 유료 전용 응답 — 이 프로세스에서 Alpha Vantage 뉴스 비활성")
+            return []
         log.warning(f"AV API 제한: {msg}")
         raise Exception(f"AV API 제한: {msg}")
 
