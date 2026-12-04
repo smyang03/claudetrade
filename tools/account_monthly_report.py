@@ -10,7 +10,7 @@
 
 usage: python tools/account_monthly_report.py [YYYY-MM]   (기본: 지난달)
 출력: data/analysis/account_monthly/<YYYY-MM>.json, .md   (런타임 산출물 — 커밋하지 않는다)
-주문 없음. KIS 조회 3~5회(국내 1·해외 거래소 3). 장중 시세 루프 아님.
+주문 없음. KIS 조회 8회(국내 2·해외 거래소 3 × 원화·달러, 대사용은 앞으로 10일 넓힘). 장중 시세 루프 아님.
 """
 from __future__ import annotations
 
@@ -29,8 +29,10 @@ SH = ROOT / "data" / "shadow"
 LANES = {"panic": ("kr_panic_etf_micro_live.jsonl", "close", "exit_session", "pnl_krw"),
          "canary": ("kr_buyback_canary_live.jsonl", "position", None, "pnl_krw"),
          # 12-04: L7(지수 편입) 레인이 월보에서 빠져 있었다 — kind='close' 행(청산 체결마다 1행)
-         "l7": ("kr_index_inclusion_live.jsonl", "close", "exit_session", "pnl_krw")}
-LANE_MARKET = {"panic": "KR", "canary": "KR", "l7": "KR", "t1": "US"}
+         "l7": ("kr_index_inclusion_live.jsonl", "close", "exit_session", "pnl_krw"),
+         # 12-05: 공모주 상장일 시초가 매도(kr_ipo_autosell) — 청약은 사람이 하고, 입고분 매도 손익이 이 레인이다
+         "ipo": ("kr_ipo_autosell_live.jsonl", "close", "exit_session", "pnl_krw")}
+LANE_MARKET = {"panic": "KR", "canary": "KR", "l7": "KR", "ipo": "KR", "t1": "US"}
 RECON_TOL_KRW, RECON_TOL_PCT = 3_000, 0.03   # 원장 vs 브로커 차이 허용(수수료·세금 추정 오차 폭)
 # T1은 kind='close' 행이 없다(CLOSED position 행 + pnl_correction) — 12-04 전에는 위 표로 읽어 월보 T1이 늘 0이었다.
 T1_LEDGER = "us_earnings_t1_live.jsonl"
@@ -75,8 +77,58 @@ def daily_nav(hist: list[dict], flows: list[dict]) -> list[dict]:
     return out
 
 
+def _row_day(r: dict) -> str:
+    """브로커 기간손익 행의 거래일(YYYY-MM-DD) — KR trad_dt, US trad_day."""
+    s = str(r.get("trad_dt") or r.get("trad_day") or "")
+    return f"{s[:4]}-{s[4:6]}-{s[6:8]}" if len(s) >= 8 else ""
+
+
+def effective_day(row: dict) -> str:
+    """자산 이력 행이 실제로 반영한 마지막 거래일. 행의 date는 라벨일 뿐이다 — 12-05 실측: US 행은 대부분 그 날짜의
+    미국 장 **개장 전**(예: 07-31 10:38 KST = 07-30 21:38 ET)에 찍혀, 라벨일 매도(07-31 AXTI 등 +$86)가 다음 달 자산에
+    들어간다 → 7월 잔차 −12.7만·8월 +10만. 찍은 시각이 장 마감(KR 15:30 KST·US 16:00 ET) 뒤면 그날, 아니면 전날."""
+    cap = str(row.get("captured_at") or "")
+    if not cap:
+        return str(row.get("date"))
+    try:
+        t = datetime.fromisoformat(cap)
+        if row.get("market") == "US":
+            from zoneinfo import ZoneInfo
+            t = t.astimezone(ZoneInfo("America/New_York"))
+            close = (16, 0)
+        else:
+            t = t.astimezone(timezone(timedelta(hours=9)))
+            close = (15, 30)
+    except (ValueError, ImportError):
+        return str(row.get("date"))
+    d = t.date() if (t.hour, t.minute) >= close else t.date() - timedelta(days=1)
+    return d.isoformat()
+
+
+def realized_between(kr_rows: list[dict], us_rows: list[dict], lo: dict, hi: dict) -> dict:
+    """시장별 (lo, hi] 거래일 실현 합 — 대사 창을 자산 이력 행이 반영한 거래일(effective_day)에 맞춘다.
+    12-05 실측: 11월 월말 행이 11-27인데 VRRM 매도(11-30, −$90 ≈ −12.1만)가 실현에 들어가 잔차 +121,715가 났다."""
+    out = {}
+    for mk, rows, f in (("KR", kr_rows, "rlzt_pfls"), ("US", us_rows, "ovrs_rlzt_pfls_amt")):
+        out[mk] = sum(float(r.get(f) or 0) * float(r.get("_fx", 1) if mk == "US" else 1)
+                      for r in rows if lo[mk] < _row_day(r) <= hi[mk])
+    return out
+
+
+def us_rows_usd_at_trade_fx(us_usd_rows: list[dict], hist: list[dict]) -> list[dict]:
+    """US 달러 실현(WCRC 01) 행에 거래일 환율(_fx, 자산 이력 US 행의 usd_krw)을 붙인다.
+    자산 이력은 달러 잔고 × 그날 환율이므로 대사도 같은 환산(달러 손익 × 거래일 환율)으로 맞춘다.
+    (12-05 실측 차이는 원화 실현 대비 수백~천 원 수준 — 7·8월 잔차의 원인은 환율이 아니라 effective_day였다.)"""
+    us_hist = [h for h in hist if h.get("market") == "US"]
+    out = []
+    for r in us_usd_rows:
+        row = asof(us_hist, _row_day(r)).get("US")
+        out.append({**r, "_fx": float(row.get("usd_krw") or 0) if row else 0.0})
+    return out
+
+
 def asset_bridge(hist: list[dict], flows: list[dict], ym: str, realized_krw: float,
-                 realized_by_market: dict | None = None) -> dict:
+                 realized_by_market: dict | None = None, realized_rows: tuple | None = None) -> dict:
     """월 자산 대사(순수): 기초 + 순입금 + 실현 + 평가변동 + 환율 환산 + 잔차 = 기말.
     환율 환산 = 기초 US 달러 잔고(현금+평가) × 월간 환율 변화. 잔차가 허용폭을 넘으면 입출금 미기록·이력 오류·월보 실현 오류 의심.
     월초·월말 값은 조회 시점이 아니라 자산 이력의 월말 행으로 고정한다(12-04 Codex 지적 — 월보가 조회 시점 자산을 붙였다)."""
@@ -89,6 +141,11 @@ def asset_bridge(hist: list[dict], flows: list[dict], ym: str, realized_krw: flo
         return {"ok": None, "error": f"자산 이력 부족(월초 {sorted(a)}·월말 {sorted(b)})"}
     stale = [f"{k}@{v['date']}" for side, dd in ((a, d0), (b, d1)) for k, v in side.items()
              if (date.fromisoformat(dd) - date.fromisoformat(str(v["date"]))).days > STALE_DAYS]
+    if realized_rows is not None:   # 브로커 행이 있으면 실현을 이력 행 날짜 창으로 다시 잰다(월 전체가 아니라)
+        realized_by_market = realized_between(realized_rows[0], realized_rows[1],
+                                              {k: effective_day(v) for k, v in a.items()},
+                                              {k: effective_day(v) for k, v in b.items()})
+        realized_krw = sum(realized_by_market.values())
     A = sum(float(x["asset_krw"]) for x in a.values())
     B = sum(float(x["asset_krw"]) for x in b.values())
     dU = sum(float(x.get("unrealized_krw") or 0) for x in b.values()) - sum(float(x.get("unrealized_krw") or 0) for x in a.values())
@@ -262,11 +319,19 @@ def main(argv: list[str]) -> int:
     tok_us = kis_api.get_access_token(market="US")
     for ex in ("NASD", "NYSE", "AMEX"):           # 공란("")은 NASD와 같은 값 — 중복이라 제외(09-24 실측)
         us_rows += kis_api.inquire_period_profit_us(tok_us, d0, d1, exchange_code=ex, max_pages=30)["rows"]
+    # 대사용 조회 — 이력 행이 반영한 거래일(effective_day)이 월 경계를 넘나들어(07-31·08-31 매도) 앞으로 10일 넓힌다.
+    # US는 달러 실현(WCRC 01) × 거래일 환율로 환산한다(자산 이력과 같은 환산).
+    b0 = (datetime.strptime(d0, "%Y%m%d") - timedelta(days=10)).strftime("%Y%m%d")
+    kr_wide = kis_api.inquire_period_trade_profit_kr(tok_kr, b0, d1, max_pages=30)["rows"]
+    us_usd = []
+    for ex in ("NASD", "NYSE", "AMEX"):
+        us_usd += kis_api.inquire_period_profit_us(tok_us, b0, d1, exchange_code=ex, won_currency=False, max_pages=30)["rows"]
     rep = {"month": ym, "range": [d0, d1], "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
            "broker": summarize_broker(kr["rows"], dedupe_us_rows(us_rows)), "lanes": lane_closes(ym)}
     rep["reconcile"] = reconcile_lanes(rep["lanes"], rep["broker"]["by_code"])
     rep["bridge"] = asset_bridge(_read(HIST), _read(FLOWS), ym, rep["broker"]["realized_total"],
-                                 {mk: rep["broker"][mk]["realized"] for mk in ("KR", "US")})
+                                 {mk: rep["broker"][mk]["realized"] for mk in ("KR", "US")},
+                                 realized_rows=(kr_wide, us_rows_usd_at_trade_fx(dedupe_us_rows(us_usd), _read(HIST))))
     rep["ops_warnings"] = ops_warnings(date.today())
     try:
         from daily_ops_report import account_total_krw
@@ -304,7 +369,7 @@ def main(argv: list[str]) -> int:
         lines += [f"- ⚠️ 산출 불가: {br.get('error')}"]
     else:
         lines += [f"- 기초 {br['start']['asset_krw']:,}({br['start']['date']}) → 기말 {br['end']['asset_krw']:,}({br['end']['date']})",
-                  f"- 순입금 {br['flow_krw']:,} · 실현 {br['realized_krw']:,} · 평가변동 {br['unrealized_change_krw']:,} · "
+                  f"- 순입금 {br['flow_krw']:,} · 실현(이력 창, US는 달러×거래일 환율) {br['realized_krw']:,} · 평가변동 {br['unrealized_change_krw']:,} · "
                   f"환율 환산 {br['fx_translation_krw']:,} · **잔차 {br['residual_krw']:,}** (허용 ±{br['tol_krw']:,}) → "
                   + ("OK" if br["ok"] else "⚠️ 확인 필요" + (f" (오래된 행: {', '.join(br['stale'])})" if br["stale"] else "")),
                   (f"- 시장별 잔차(입출금 미반영, 환전은 양쪽 반대 부호): KR {br['residual_by_market_ex_flow']['KR']:,} · "

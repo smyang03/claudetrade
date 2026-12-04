@@ -232,7 +232,9 @@ def cmd_reconcile() -> int:
                         "exit_price": px, "at": _now_iso()})
             ent = float(p.get("entry_price") or px)
             out.append({"kind": "close", "ticker": o["ticker"], "corp_name": p.get("corp_name"), "qty": filled,
-                        "entry_price": ent, "exit_price": px, "pnl_krw": close_pnl(ent, px, filled), "at": _now_iso()})
+                        "entry_price": ent, "exit_price": px, "pnl_krw": close_pnl(ent, px, filled),
+                        "exit_session": _today().isoformat(),   # 월보 귀속 달(KST) — at은 UTC라 1일 08:43 매도가 전달로 간다
+                        "at": _now_iso()})
             print(f"  {o['ticker']} {p.get('corp_name')} 매도 {filled}주 @ {px:,.0f} (공모가 {ent:,.0f})")
     _append(out)
     left = [p for p in _positions(_read(LEDGER)).values() if str(p.get("status")).upper() == "OPEN"]

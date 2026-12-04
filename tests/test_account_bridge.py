@@ -50,6 +50,24 @@ def test_alert_lines_cover_recon_bridge_and_calendar():
     assert a.alert_lines({"reconcile": {}, "bridge": {"ok": True}, "ops_warnings": []}) == []
 
 
+def test_effective_day_uses_capture_time_vs_market_close():
+    # 12-05 실측: US 07-31 행은 07-31 10:38 KST(= 07-30 21:38 ET, 장 마감 뒤) → 07-30까지 반영
+    assert a.effective_day({"market": "US", "date": "2026-07-31", "captured_at": "2026-07-31T10:38:00+09:00"}) == "2026-07-30"
+    # 08-29 행이 08-30 00:28 KST(= 08-29 11:28 ET, 장중) → 08-28까지만 확정
+    assert a.effective_day({"market": "US", "date": "2026-08-29", "captured_at": "2026-08-30T00:28:00+09:00"}) == "2026-08-28"
+    assert a.effective_day({"market": "KR", "date": "2026-11-27", "captured_at": "2026-11-27T23:59:00+09:00"}) == "2026-11-27"
+    assert a.effective_day({"market": "KR", "date": "2026-11-27", "captured_at": "2026-11-27T10:00:00+09:00"}) == "2026-11-26"
+    assert a.effective_day({"market": "KR", "date": "2026-11-27"}) == "2026-11-27"
+
+
+def test_realized_between_windows_by_effective_day_and_converts_usd():
+    kr = [{"trad_dt": "20261127", "rlzt_pfls": "1000"}, {"trad_dt": "20261130", "rlzt_pfls": "500"}]
+    us = [{"trad_day": "20261130", "ovrs_rlzt_pfls_amt": "-90", "_fx": 1340.0},     # 월말 행 뒤 매도 → 제외
+          {"trad_day": "20261125", "ovrs_rlzt_pfls_amt": "-10", "_fx": 1340.0}]
+    got = a.realized_between(kr, us, {"KR": "2026-10-31", "US": "2026-10-30"}, {"KR": "2026-11-27", "US": "2026-11-27"})
+    assert got == {"KR": 1000.0, "US": -13400.0}
+
+
 def test_kr_delayed_open_gap_warns_sep_to_nov_without_this_year_entry():
     assert llc.kr_delayed_open_gap(date(2026, 10, 1)) is None               # 2026-11-19 등록됨
     assert llc.kr_delayed_open_gap(date(2027, 8, 1)) is None                # 9월 전
