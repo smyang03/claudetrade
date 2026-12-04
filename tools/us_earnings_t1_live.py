@@ -86,15 +86,27 @@ def _env_gate() -> tuple[bool, dict]:
     except (OSError, ValueError):
         overrides = {}
     keys = ["T1_LIVE_ENABLED", "T1_LIVE_BUDGET_KRW", "T1_LIVE_SLOT_KRW", "T1_LIVE_MAX_SLOTS",
-            "T1_LIVE_MAX_NEW_PER_DAY", "T1_LIVE_MIN_DVOL_USD"]
+            "T1_LIVE_MAX_NEW_PER_DAY", "T1_LIVE_MIN_DVOL_USD", "T1_LIVE_LOSS_LIMIT_KRW", "T1_LIVE_LOSS_BASELINE"]
     a = {k: str(envfile.get(k, "")).strip() for k in keys}
     b = {k: str(overrides.get(k, "")).strip() for k in keys}
     mismatch = {k: (a[k], b[k]) for k in keys if a[k] != b[k]}
     enabled = a["T1_LIVE_ENABLED"].lower() == "true" and not mismatch
     cfg = {"budget": float(a["T1_LIVE_BUDGET_KRW"] or 1_000_000), "slot": float(a["T1_LIVE_SLOT_KRW"] or 140_000),
            "max_slots": int(a["T1_LIVE_MAX_SLOTS"] or 7), "max_new": int(a["T1_LIVE_MAX_NEW_PER_DAY"] or 1),
-           "min_dvol": float(a["T1_LIVE_MIN_DVOL_USD"] or 5e6), "mismatch": mismatch, "enabled_flag": a["T1_LIVE_ENABLED"]}
+           "min_dvol": float(a["T1_LIVE_MIN_DVOL_USD"] or 5e6), "mismatch": mismatch, "enabled_flag": a["T1_LIVE_ENABLED"],
+           # 12-05: 누적 실현손실 한도(L7·캐너리와 같은 '신규 매수 정지'형). 빈 값이면 한도 없음(이전 동작 그대로).
+           "loss_limit": float(a["T1_LIVE_LOSS_LIMIT_KRW"] or 0), "loss_baseline": a["T1_LIVE_LOSS_BASELINE"]}
     return enabled, cfg
+
+
+def loss_limit_state(rows: list[dict], limit: float, baseline: str, fx_on=None) -> tuple[bool, float, int]:
+    """(한도 도달, baseline 이후 만기 청산 원화 실현 합, 원화 미산출 건수). limit ≤ 0이면 한도 없음.
+    L7·캐너리와 같은 구조 — 한 건의 손실을 막는 게 아니라, 누적 실현이 −limit 이하가 되면 새 매수를 멈춘다."""
+    if limit <= 0:
+        return False, 0.0, 0
+    xs = [x for x in realized_closes(rows, fx_on) if str(x.get("exit_session") or "") >= str(baseline or "")]
+    pnl = sum(float(x["pnl_krw"]) for x in xs if x.get("pnl_krw") is not None)
+    return pnl <= -limit, pnl, sum(1 for x in xs if x.get("pnl_krw") is None)
 
 
 def _isolation_gate() -> bool:
@@ -268,6 +280,25 @@ def cmd_buy(dry: bool) -> int:
     today = str(_today_et())
     if any(r.get("kind") == "order" and r.get("side") == "buy" and r.get("session") == today for r in _read(LEDGER)):
         print("[T1 live] 오늘 매수 주문 이미 있음 — 멱등 종료"); return 0
+    cfg.setdefault("loss_limit", 0.0)
+    cfg.setdefault("loss_baseline", "")
+    hit, lpnl, nmiss = loss_limit_state(_read(LEDGER), cfg["loss_limit"], cfg["loss_baseline"])
+    if hit:
+        msg = (f"[T1 live] 누적 실현손실 {lpnl:,.0f}원(기준일 {cfg['loss_baseline'] or '처음'} 이후) ≤ "
+               f"−{cfg['loss_limit']:,.0f} — 신규 매수 중단(보유 만기 청산은 계속)")
+        print(msg)
+        if not dry and not any(r.get("kind") == "skip" and r.get("reason") == "loss_limit" for r in _read(LEDGER)):
+            _append([{"kind": "skip", "session": today, "reason": "loss_limit", "pnl_krw": round(lpnl), "at": _now_iso()}])
+            try:
+                from dotenv import load_dotenv
+                load_dotenv(str(ROOT / ".env.live"), override=False)
+                import telegram_reporter as tg
+                tg.send("⚠️ " + msg, parse_mode=None, critical=True)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[T1 live] 텔레그램 실패: {type(exc).__name__}")
+        return 0
+    if nmiss:
+        print(f"[T1 live] 손실한도 계산에서 원화 미산출 {nmiss}건 제외")
     win = _order_window()
     if win != "ok":
         print(f"[T1 live] 주문 창(09:05~09:26 ET) 밖 실행({win}) — 매수 안 함(다른 계절 트리거·늦은 따라잡기)")

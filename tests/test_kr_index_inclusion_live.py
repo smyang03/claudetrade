@@ -141,6 +141,43 @@ def test_buy_rerun_fills_only_missing_tickers(tmp_path, monkeypatch, capsys):
     assert L.cmd_buy(False) == 0 and sent == [("000002", full["000002"])]
 
 
+def test_buy_sends_limit_at_prev_close_plus_12pct_and_checks_cash_at_limit(tmp_path, monkeypatch):
+    """12-05 — 시장가(현금 ×1.30 확인) → 전일 종가 +12% 지정가(호가 내림), 현금 확인도 지정가 기준."""
+    import live_lane_common as llc
+    assert llc.kr_limit_floor(12_000, 0.12) == 13_440 and llc.kr_limit_floor(300_000, 0.12) == 336_000
+    assert llc.kr_limit_floor(46_900, 0.12) == 52_500                     # 52,528 → 100원 단위 내림
+    assert llc.kr_limit_floor(10_000, 0.30) == llc.kr_upper_limit_floor(10_000)
+    monkeypatch.setattr(L, "CHANGES", _csv(tmp_path))
+    led = tmp_path / "led.jsonl"
+    monkeypatch.setattr(L, "LEDGER", led)
+    monkeypatch.setattr(L, "_today", lambda: date(2026, 11, 23))
+    monkeypatch.setattr(L, "_env_gate", lambda: (True, {"round_krw": 500_000, "loss_limit": 100_000,
+                                                       "indexes": {"KOSPI200", "KOSDAQ150"}, "mismatch": {}, "enabled_flag": "true"}))
+    px = {"000001": 12_000.0, "000002": 300_000.0}
+    monkeypatch.setattr(L, "_prev_close", lambda t, d: px[t])
+    monkeypatch.setattr(L, "_bot_has_isolation", lambda: (True, ""))
+    monkeypatch.setattr(L, "kr_order_window", lambda kind: (True, ""))
+    full = L.allocate(500_000, px)
+
+    class _Kis:
+        @staticmethod
+        def get_balance(token, market, force_refresh):
+            return {}
+
+    sent = []
+    monkeypatch.setattr(L, "_kis", lambda: (_Kis, "tok"))
+    # 현금 = 지정가 기준 필요액 합 정확히 — 예전 ×1.30 확인이면 일부를 건너뛰었을 금액
+    need = sum(q * llc.kr_limit_floor(px[t], 0.12) for t, q in full.items())
+    monkeypatch.setattr(L, "safe_cash_krw", lambda bal: float(need))
+    monkeypatch.setattr(L, "place_safely", lambda kis, t, q, price, side, token, market: sent.append((t, q, price))
+                        or {"success": True, "order_no": "1", "msg": "ok"})
+    monkeypatch.setattr(L, "order_state", lambda res: "ok")
+    assert L.cmd_buy(False) == 0
+    assert sorted(sent) == sorted((t, q, llc.kr_limit_floor(px[t], 0.12)) for t, q in full.items())
+    orders = [json.loads(x) for x in led.read_text(encoding="utf-8").splitlines() if '"kind": "order"' in x]
+    assert all(o["limit_price"] == llc.kr_limit_floor(px[o["ticker"]], 0.12) for o in orders)
+
+
 def test_due_sells_today_or_overdue_only():
     rows = [{"kind": "position", "ticker": "A", "status": "OPEN", "filled_qty": 3, "exit_session": "2026-12-10", "round": "r"},
             {"kind": "position", "ticker": "B", "status": "OPEN", "filled_qty": 2, "exit_session": "2026-12-11", "round": "r"},

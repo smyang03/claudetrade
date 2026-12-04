@@ -3,7 +3,7 @@
 
 근거: 사전등록 docs/reports/preregistration_q4_2026_20261022.md §1 통과(docs/reports/kr_index_inclusion_test_20261030.md —
 25 클러스터 규모매칭 초과 +4.80% t 4.82, IS +4.69 / OOS +4.91, 22/25 양. 엣지는 KOSDAQ150 쪽, KOSPI200 단독 t 1.79).
-계약: KOSPI200·KOSDAQ150 정기변경 **신규 편입 종목**을 발표 다음 거래일 시가(장전 동시호가 시장가)에 사고,
+계약: KOSPI200·KOSDAQ150 정기변경 **신규 편입 종목**을 발표 다음 거래일 시가(장전 동시호가, 12-05부터 전일 종가 +12% 지정가)에 사고,
 효력일 전 거래일 종가(장 마감 동시호가 시장가)에 판다. 회차당 총액 KR_INDEX_INCL_ROUND_KRW를 편입 종목에 등분하되,
 싼 순으로 1주씩 최대한 많은 종목을 담고 남은 돈으로 등가중 목표까지 더 산다(정수 주, allocate 참조).
 
@@ -19,7 +19,7 @@ ticker, name, action=add/delete, source_url)이 들어가면 다음 거래일 08
 매수 작업이 경고를 남긴다.
 
 명령 (운영 파이썬 — kis_api 필요)
-  buy        장전(KST 08:40). 오늘이 진입 세션인 회차를 장전 시장가 매수.
+  buy        장전(KST 08:40). 오늘이 진입 세션인 회차를 장전 지정가 매수(전일 종가 +12%, ENTRY_LIMIT_PCT).
   sell       장 마감 동시호가(KST 15:20:40). 오늘이 청산 세션(효력일 전 거래일)인 보유를 시장가 매도.
              청산 세션이 지났는데 OPEN이면(늦은 실행) 장중 아무 때나 시장가로 판다.
   reconcile  장 마감 후(KST 16:15). 체결 확인·손익 기록. 청산 세션을 넘긴 OPEN은 다음 시가 예약매도(A1).
@@ -43,6 +43,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 from live_lane_common import (KST as _KST, kr_order_window, kr_wait_for_delayed_open, live_sell_order_exists, order_state,  # noqa: E402
+                              kr_limit_floor,
                               place_safely, reserve_exit_rows, reserve_close_cond_rows, resv_target_session,
                               kr_resv_window, resolve_unknown_order_rows,
                               fill_pending, holdings_shortfall,
@@ -53,7 +54,12 @@ LEDGER = ROOT / "data" / "shadow" / "kr_index_inclusion_live.jsonl"
 CHANGES = ROOT / "data" / "reference" / "kr_index_changes.csv"
 START_CFG = ROOT / "config" / "v2_start_config.json"
 SOURCE = "kr_index_inclusion"
-MARKET_BUFFER = 1.30           # 시장가 매수 증거금(상한가 기준) — 전일 종가 × 1.3까지 현금 확인
+MARKET_BUFFER = 1.30           # (12-05 이전) 시장가 매수 증거금(상한가 기준) — 전일 종가 × 1.3까지 현금 확인
+# 12-05 운영자 "진행": 시가 시장가 → 전일 종가 +12% 지정가(호가 내림). 22회차 재현(data/analysis/capacity_review_20261205):
+# +10%에서도 체결 289/290·초과 +4.97% t 4.07(시장가 +4.95%)로 같고, 놓치는 갭 큰 종목은 수익 꼬리가 아니다(상위 10% 중 갭>10% 0건).
+# 과거 최대 갭 12.8%·차순위 9.87%라 여유 두고 12%. 현금 확인이 ×1.30 → ×1.12라 70만 회차 필요 현금 91만 → 78.4만.
+# 시가가 지정가를 넘으면 미체결 → reconcile이 그 포지션을 CLOSED(filled 0)로 닫는다.
+ENTRY_LIMIT_PCT = 0.12
 FEE_RATE = 0.00015             # 위탁수수료 편도 근사(브로커 실측 ≈ 0.004% — 보수적)
 SELL_TAX = 0.0020              # 2026 KR 매도 거래세(코스피 0.05+농특 0.15 / 코스닥 0.20)
 KEYS = ["KR_INDEX_INCL_ENABLED", "KR_INDEX_INCL_ROUND_KRW", "KR_INDEX_INCL_LOSS_LIMIT_KRW", "KR_INDEX_INCL_INDEXES"]
@@ -334,15 +340,18 @@ def cmd_buy(dry: bool, late_round: str | None = None) -> int:
         cash = safe_cash_krw(kis.get_balance(token, market="KR", force_refresh=True))
         names = {x["ticker"]: x for x in g["adds"]}
         for t, q in sorted(plan.items(), key=lambda kv: kv[1] * prices[kv[0]]):
-            need = q * prices[t] * MARKET_BUFFER
-            if need > cash:
+            limit_px = kr_limit_floor(prices[t], ENTRY_LIMIT_PCT)
+            need = q * limit_px
+            if limit_px <= 0 or need > cash:
                 print(f"  건너뜀 {t}: 주문가능현금 부족({cash:,.0f} < {need:,.0f})")
                 _append([_skip(today, a, t, "cash_short", f"{cash:,.0f} < {need:,.0f}")]); continue
             cash -= need
-            res = place_safely(kis, t, q, 0, "buy", token, market="KR")
+            res = place_safely(kis, t, q, limit_px, "buy", token, market="KR")
             st = order_state(res)
-            print(f"  시장가 매수 {t} {names[t]['name']} x{q} (전일종가 {prices[t]:,.0f}) → {st} {res.get('msg', '')}")
+            print(f"  지정가 매수 {t} {names[t]['name']} x{q} @{limit_px:,} (전일종가 {prices[t]:,.0f} +{ENTRY_LIMIT_PCT:.0%})"
+                  f" → {st} {res.get('msg', '')}")
             _append([{"kind": "order", "session": today.isoformat(), "round": a, "ticker": t, "side": "buy", "qty": q,
+                      "limit_price": limit_px,
                       "order_no": res.get("order_no", ""), "success": res.get("success"), "state": st,
                       "msg": str(res.get("msg") or "")[:160], "at": _now_iso(),
                       **({"late_entry_sessions": late[a]} if a in late else {})}]

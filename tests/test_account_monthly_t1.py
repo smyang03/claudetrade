@@ -53,6 +53,17 @@ def test_t1_month_reads_closed_positions_not_close_kind():
     assert dec["items"][0]["source"] == "pnl_correction"
 
 
+def test_t1_loss_limit_counts_only_closes_since_baseline():
+    fx = lambda d: 1342.65  # noqa: E731
+    assert T.loss_limit_state(_rows(), 0, "", fx) == (False, 0.0, 0)                 # 빈 값 = 한도 없음
+    hit, pnl, miss = T.loss_limit_state(_rows(), 30_000, "2026-12-01", fx)            # NVTS(12-03) −40,002만 셈
+    assert hit and pnl == -40002 and miss == 0
+    hit, pnl, _ = T.loss_limit_state(_rows(), 50_000, "2026-12-01", fx)
+    assert not hit and pnl == -40002
+    hit, pnl, _ = T.loss_limit_state(_rows(), 50_000, "", fx)                         # 기준일 없음 = 처음부터(STLA 포함)
+    assert hit and pnl < -50_000
+
+
 def test_t1_month_fx_failure_counts_missing_not_zero():
     nov = A.t1_month("2026-11", _rows(), fx_on=lambda d: None)
     assert nov["n"] == 1 and nov["missing_krw"] == 1 and nov["items"][0]["pnl_krw"] is None

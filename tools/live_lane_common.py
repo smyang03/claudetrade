@@ -294,6 +294,15 @@ def kr_tick(price: float) -> int:
     return 1_000
 
 
+def kr_limit_floor(base_close: float, pct: float) -> int:
+    """기준가 × (1+pct)를 그 가격대 호가단위로 내림 — 지정가 매수 상한. pct 0.3이면 kr_upper_limit_floor와 같다."""
+    raw = float(base_close or 0) * (1.0 + float(pct))
+    if raw <= 0:
+        return 0
+    t = kr_tick(raw)
+    return int(math.floor(raw / t) * t)
+
+
 def kr_upper_limit_floor(base_close: float) -> int:
     """기준가(전일 종가) × 1.3을 그 가격대 호가단위로 내림 — 실제 상한가 이하가 보장되는 가장 높은 호가.
     권리락·액면변경 등으로 기준가가 다르면 실제 상한가를 넘을 수 있고 그 주문은 거부된다(호출 측은 거부를 정상 경로로 본다)."""
