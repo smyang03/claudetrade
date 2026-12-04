@@ -24,7 +24,11 @@ sys.path.insert(0, str(ROOT / "tools"))
 OUT = ROOT / "data" / "analysis" / "account_monthly"
 SH = ROOT / "data" / "shadow"
 LANES = {"panic": ("kr_panic_etf_micro_live.jsonl", "close", "exit_session", "pnl_krw"),
-         "canary": ("kr_buyback_canary_live.jsonl", "position", None, "pnl_krw")}
+         "canary": ("kr_buyback_canary_live.jsonl", "position", None, "pnl_krw"),
+         # 12-04: L7(지수 편입) 레인이 월보에서 빠져 있었다 — kind='close' 행(청산 체결마다 1행)
+         "l7": ("kr_index_inclusion_live.jsonl", "close", "exit_session", "pnl_krw")}
+LANE_MARKET = {"panic": "KR", "canary": "KR", "l7": "KR", "t1": "US"}
+RECON_TOL_KRW, RECON_TOL_PCT = 3_000, 0.03   # 원장 vs 브로커 차이 허용(수수료·세금 추정 오차 폭)
 # T1은 kind='close' 행이 없다(CLOSED position 행 + pnl_correction) — 12-04 전에는 위 표로 읽어 월보 T1이 늘 0이었다.
 T1_LEDGER = "us_earnings_t1_live.jsonl"
 
@@ -74,39 +78,68 @@ def summarize_broker(kr_rows: list[dict], us_rows: list[dict]) -> dict:
     kr = {"realized": 0.0, "cost": 0.0, "sells": 0}
     us = {"realized": 0.0, "cost": 0.0, "sells": 0}
     by = defaultdict(float)
+    code = defaultdict(float)
     for r in kr_rows:
         kr["realized"] += float(r.get("rlzt_pfls") or 0)
         kr["cost"] += float(r.get("fee") or 0) + float(r.get("tl_tax") or 0)
         kr["sells"] += 1 if float(r.get("sll_qty") or 0) > 0 else 0
         by[f"KR {r.get('pdno')} {r.get('prdt_name', '')}"] += float(r.get("rlzt_pfls") or 0)
+        code[f"KR:{r.get('pdno')}"] += float(r.get("rlzt_pfls") or 0)
     for r in us_rows:
         us["realized"] += float(r.get("ovrs_rlzt_pfls_amt") or 0)
         us["cost"] += float(r.get("stck_sll_tlex") or 0)
         us["sells"] += 1
         by[f"US {r.get('ovrs_pdno')} {r.get('ovrs_item_name', '')}"] += float(r.get("ovrs_rlzt_pfls_amt") or 0)
+        code[f"US:{r.get('ovrs_pdno')}"] += float(r.get("ovrs_rlzt_pfls_amt") or 0)
     tot = kr["realized"] + us["realized"]
     return {"KR": {k: round(v) for k, v in kr.items()}, "US": {k: round(v) for k, v in us.items()},
             "realized_total": round(tot), "cost_total": round(kr["cost"] + us["cost"]),
             "pre_cost_total": round(tot + kr["cost"] + us["cost"]),
-            "by_ticker": {k: round(v) for k, v in sorted(by.items(), key=lambda kv: kv[1])}}
+            "by_ticker": {k: round(v) for k, v in sorted(by.items(), key=lambda kv: kv[1])},
+            "by_code": {k: round(v) for k, v in code.items()}}
+
+
+def reconcile_lanes(lanes: dict, by_code: dict) -> dict:
+    """레인 원장 손익 vs 브로커 실현(같은 달·레인 종목 합). 순수 함수.
+    12-04 도입 배경: T1 원화 회계·월보 T1 0 고정·US 이중 계상이 몇 달 조용히 틀려 있었다 — 매달 자동 대사로 깃발을 세운다.
+    같은 종목을 다른 레인·수동 매매가 같은 달에 팔면 차이가 날 수 있다(그때는 사람이 원인 확인)."""
+    out = {}
+    for lane, v in lanes.items():
+        tks = sorted(set(v.get("tickers") or []))
+        if not tks:
+            continue
+        mk = LANE_MARKET.get(lane, "KR")
+        broker = sum(float(by_code.get(f"{mk}:{t}", 0)) for t in tks)
+        missing = [t for t in tks if f"{mk}:{t}" not in by_code]
+        diff = float(v["pnl_krw"]) - broker
+        tol = max(RECON_TOL_KRW, RECON_TOL_PCT * abs(broker))
+        out[lane] = {"ledger": round(float(v["pnl_krw"])), "broker": round(broker), "diff": round(diff),
+                     "missing_in_broker": missing, "ok": abs(diff) <= tol and not missing}
+    return out
 
 
 def lane_closes(ym: str) -> dict:
     out = {}
     for lane, (fname, kind, dkey, pkey) in LANES.items():
         rows = _read(SH / fname)
-        s = 0.0
-        n = 0
-        for r in rows:
+        picked: dict = {}
+        for i, r in enumerate(rows):
             if r.get("kind") != kind or r.get(pkey) is None:
                 continue
             if kind == "position" and r.get("status") != "CLOSED":
                 continue
             d = str(r.get(dkey) or r.get("at") or "")[:7]
-            if d == ym:
-                s += float(r[pkey]); n += 1
-        out[lane] = {"n": n, "pnl_krw": round(s)}
-    out["t1"] = t1_month(ym, _read(SH / T1_LEDGER))
+            if d != ym:
+                continue
+            # position 형 원장은 같은 보유가 재시도 등으로 CLOSED를 여러 번 쓸 수 있다(예: 403870 미접수 0 → 실청산) — 마지막 행만
+            key = (r.get("ticker"), r.get("entry_session")) if kind == "position" else i
+            picked[key] = r
+        vals = list(picked.values())
+        out[lane] = {"n": len(vals), "pnl_krw": round(sum(float(r[pkey]) for r in vals)),
+                     "tickers": sorted({str(r.get("ticker")) for r in vals if float(r[pkey]) != 0 or kind == "close"})}
+    t1 = t1_month(ym, _read(SH / T1_LEDGER))
+    t1["tickers"] = sorted({str(x.get("ticker")) for x in t1["items"] if x.get("pnl_krw") is not None})
+    out["t1"] = t1
     return out
 
 
@@ -126,6 +159,7 @@ def main(argv: list[str]) -> int:
         us_rows += kis_api.inquire_period_profit_us(tok_us, d0, d1, exchange_code=ex, max_pages=30)["rows"]
     rep = {"month": ym, "range": [d0, d1], "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
            "broker": summarize_broker(kr["rows"], dedupe_us_rows(us_rows)), "lanes": lane_closes(ym)}
+    rep["reconcile"] = reconcile_lanes(rep["lanes"], rep["broker"]["by_code"])
     try:
         from daily_ops_report import account_total_krw
         snap = json.loads((ROOT / "state" / "live_broker_truth_snapshot.json").read_text(encoding="utf-8"))
@@ -150,9 +184,18 @@ def main(argv: list[str]) -> int:
               + (f"{x['pnl_krw']:,}" if x.get("pnl_krw") is not None else "산출 실패")
               + f" ({x['source']}" + (f", 원본 {x['pnl_krw_original']:,}" if x.get("pnl_krw_original") is not None
                                       and x["source"] == "pnl_correction" else "") + ")" for x in t1["items"]]
+    rc = rep["reconcile"]
+    if rc:
+        lines += ["", "| 대사(원장 vs 브로커) | 원장 | 브로커 | 차이 | 판정 |", "|---|---:|---:|---:|---|"]
+        lines += [f"| {k} | {v['ledger']:,} | {v['broker']:,} | {v['diff']:,} | "
+                  + ("OK" if v["ok"] else "⚠️ 확인 필요" + (f" (브로커에 없음: {', '.join(v['missing_in_broker'])})"
+                                                          if v["missing_in_broker"] else "")) + " |" for k, v in rc.items()]
     lines += ["", "종목별(실현):"] + [f"- {k}: {v:,}" for k, v in b["by_ticker"].items()]
     (OUT / f"{ym}.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines[:4]))
+    bad = {k: v["diff"] for k, v in rc.items() if not v["ok"]}
+    if bad:
+        print(f"⚠️ 레인 대사 차이: {bad}")
     print("saved", OUT / f"{ym}.md")
     return 0
 

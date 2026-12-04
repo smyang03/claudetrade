@@ -71,16 +71,33 @@ def _env_gate() -> tuple[bool, dict]:
         overrides = (json.loads(START_CFG.read_text(encoding="utf-8")).get("env_overrides") or {})
     except (OSError, ValueError):
         overrides = {}
-    a = {k: str(envfile.get(k, "")).strip() for k in KEYS}
-    b = {k: str(overrides.get(k, "")).strip() for k in KEYS}
-    mismatch = {k: (a[k], b[k]) for k in KEYS if a[k] != b[k]}
+    keys = KEYS + L7_KEYS
+    a = {k: str(envfile.get(k, "")).strip() for k in keys}
+    b = {k: str(overrides.get(k, "")).strip() for k in keys}
+    mismatch = {k: (a[k], b[k]) for k in keys if a[k] != b[k]}
     enabled = a["CASH_PARKING_ENABLED"].lower() == "true" and not mismatch
+    base = float(a["CASH_PARKING_KR_KEEP_KRW"] or 400_000)
+    l7_on = a["KR_INDEX_INCL_ENABLED"].lower() == "true"
+    l7_round = float(a["KR_INDEX_INCL_ROUND_KRW"] or 0)
     cfg = {"us_ticker": a["CASH_PARKING_US_TICKER"] or "SGOV",
            "us_keep_usd": float(a["CASH_PARKING_US_KEEP_USD"] or 900),
            "kr_ticker": a["CASH_PARKING_KR_TICKER"] or "423160",
-           "kr_keep_krw": float(a["CASH_PARKING_KR_KEEP_KRW"] or 400_000),
+           "kr_keep_base_krw": base,
+           "kr_keep_krw": kr_keep_for(base, datetime.now(KST).month, l7_on, l7_round),
            "mismatch": mismatch, "enabled_flag": a["CASH_PARKING_ENABLED"]}
     return enabled, cfg
+
+
+L7_KEYS = ["KR_INDEX_INCL_ENABLED", "KR_INDEX_INCL_ROUND_KRW"]
+L7_ANNOUNCE_MONTHS = (5, 11)   # KOSDAQ150 정기변경 발표 달 — 발표 저녁 → 다음 날 08:41 매수라 14:50 재조정으로는 못 맞춘다
+
+
+def kr_keep_for(base: float, month: int, l7_enabled: bool, l7_round_krw: float) -> float:
+    """KR 현금 유지액(12-04 운영자 결정): 평소 base(캐너리 2건분), L7 발표 달(5·11월)엔 회차 금액을 더한다.
+    발표 달 첫 거래일 14:50 재조정이 파킹을 풀어 회차 현금을 미리 확보한다. 순수 함수."""
+    if l7_enabled and month in L7_ANNOUNCE_MONTHS and l7_round_krw > 0:
+        return base + l7_round_krw
+    return base
 
 
 def _bot_has_isolation() -> tuple[bool, str]:

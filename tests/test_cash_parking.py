@@ -60,3 +60,12 @@ def test_rebalance_decision_parks_excess_unparks_deficit_with_hysteresis():
     assert cp.rebalance_decision(0.0, 600.0, 100.7, 2) == ("unpark", 2)          # 보유 상한
     assert cp.rebalance_decision(0.0, 600.0, 100.7, 0) == ("hold", 0)
     assert cp.rebalance_decision(10.0, 600.0, 0.0, 3) == ("hold", 0)
+
+
+def test_kr_keep_raised_in_l7_announce_months():
+    # 12-04 운영자 결정: 평소 80만, L7 발표 달(5·11월)엔 회차 금액을 더해 다음 날 아침 매수 현금 확보
+    assert c.kr_keep_for(800_000, 12, True, 700_000) == 800_000
+    assert c.kr_keep_for(800_000, 5, True, 700_000) == 1_500_000
+    assert c.kr_keep_for(800_000, 11, True, 700_000) == 1_500_000
+    assert c.kr_keep_for(800_000, 11, False, 700_000) == 800_000     # L7 꺼지면 올리지 않는다
+    assert c.kr_keep_for(800_000, 6, True, 700_000) == 800_000

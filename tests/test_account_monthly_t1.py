@@ -65,3 +65,36 @@ def test_dedupe_us_rows_drops_cross_exchange_duplicate():
     rows = A.dedupe_us_rows([stla, vrrm, dict(stla)])
     assert len(rows) == 2
     assert A.summarize_broker([], rows)["US"]["realized"] == round(-68456.42 - 120913.576)
+
+
+def test_l7_lane_in_monthly_and_canary_last_closed_only(tmp_path, monkeypatch):
+    # 12-04: L7 레인이 월보에서 빠져 있었다 + 캐너리 재시도로 CLOSED가 두 번(미접수 0 → 실청산) 써진 보유는 마지막만
+    import json
+    (tmp_path / "kr_index_inclusion_live.jsonl").write_text("\n".join(json.dumps(r) for r in [
+        {"kind": "close", "ticker": "115180", "exit_session": "2026-12-10", "pnl_krw": 15000},
+        {"kind": "close", "ticker": "252990", "exit_session": "2026-12-10", "pnl_krw": -2000}]), encoding="utf-8")
+    (tmp_path / "kr_buyback_canary_live.jsonl").write_text("\n".join(json.dumps(r) for r in [
+        {"kind": "position", "ticker": "403870", "entry_session": "2026-11-25", "status": "CLOSED", "pnl_krw": 0,
+         "at": "2026-12-01T09:00:00+00:00"},
+        {"kind": "position", "ticker": "403870", "entry_session": "2026-11-25", "status": "CLOSED", "pnl_krw": 26114,
+         "at": "2026-12-02T00:10:03+00:00"}]), encoding="utf-8")
+    monkeypatch.setattr(A, "SH", tmp_path)
+    lanes = A.lane_closes("2026-12")
+    assert lanes["l7"] == {"n": 2, "pnl_krw": 13000, "tickers": ["115180", "252990"]}
+    assert lanes["canary"]["n"] == 1 and lanes["canary"]["pnl_krw"] == 26114
+
+
+def test_reconcile_lanes_flags_mismatch_and_missing():
+    lanes = {"l7": {"pnl_krw": 13000, "tickers": ["115180", "252990"]},
+             "canary": {"pnl_krw": 26114, "tickers": ["403870"]},
+             "t1": {"pnl_krw": -189887, "tickers": ["STLA", "VRRM"]},
+             "panic": {"pnl_krw": 0, "tickers": []}}
+    by_code = {"KR:115180": 14800, "KR:252990": -2100, "KR:403870": 20000,
+               "US:STLA": -68456, "US:VRRM": -120914}
+    rc = A.reconcile_lanes(lanes, by_code)
+    assert rc["l7"]["ok"] and rc["l7"]["diff"] == 300              # 허용 3,000원 안
+    assert not rc["canary"]["ok"] and rc["canary"]["diff"] == 6114  # 3,000·3% 초과 → 깃발
+    assert rc["t1"]["ok"]                                            # −517, 11월 실측 차이
+    assert "panic" not in rc                                         # 마감 없는 레인은 대사 생략
+    rc2 = A.reconcile_lanes({"l7": {"pnl_krw": 1000, "tickers": ["999999"]}}, by_code)
+    assert not rc2["l7"]["ok"] and rc2["l7"]["missing_in_broker"] == ["999999"]
