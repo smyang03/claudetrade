@@ -45,6 +45,17 @@ KR_DELAYED_OPEN_MIN = {
 }
 
 
+def kr_delayed_open_gap(today: date) -> str | None:
+    """9~11월인데 올해 11월 개장 지연일(수능)이 표에 없으면 경고 문구 — 미입력이면 그날 08:41 시가 주문이 전량 거부된다.
+    월보(매월 1일) 실행 때 텔레그램으로 보낸다 → 9·10·11월 1일 세 번 기회. 날짜는 교육부 발표 확정 후에만 넣는다."""
+    if not 9 <= today.month <= 11:
+        return None
+    if any(k.startswith(f"{today.year}-11-") for k in KR_DELAYED_OPEN_MIN):
+        return None
+    return (f"⚠️ {today.year}년 수능일(KRX 개장·마감 1시간 지연) 미입력 — tools/live_lane_common.py KR_DELAYED_OPEN_MIN에 "
+            f"추가 필요. 빠지면 그날 L7·캐너리 시가 주문이 '장운영시간이 아닙니다'로 전량 거부된다(2026-11-19 24건).")
+
+
 def kr_session_delay_min(d: date) -> tuple[int, int]:
     """그날 KRX (개장 지연분, 마감 지연분). 수능일은 둘 다 60, 새해 첫 거래일은 개장만 60(마감 15:30 그대로)."""
     if d.isoformat() in KR_DELAYED_OPEN_MIN:
