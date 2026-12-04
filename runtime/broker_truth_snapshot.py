@@ -252,10 +252,27 @@ def normalize_order(market: str, row: dict[str, Any]) -> dict[str, Any]:
         "fill_time": str(row.get("fill_time") or row.get("order_time") or "").strip(),
         "source": "broker",
     }
+    raw = row.get("raw") if isinstance(row.get("raw"), dict) else {}
+    dvsn_cd = str(_first_value(row, ("ord_dvsn_cd", "order_dvsn"), "") or _first_value(raw, ("ord_dvsn_cd", "ORD_DVSN_CD"), "") or "").strip()
+    dvsn_name = str(_first_value(row, ("ord_dvsn_name",), "") or _first_value(raw, ("ord_dvsn_name", "ORD_DVSN_NAME"), "") or "").strip()
+    if dvsn_cd or dvsn_name:
+        normalized["ord_dvsn_cd"] = dvsn_cd
+        normalized["ord_dvsn_name"] = dvsn_name
     flags = open_order_integrity_flags(normalized)
     if flags:
         normalized["integrity_flags"] = flags
     return normalized
+
+
+# KR 주문구분 중 가격이 없는 것 — 01 시장가, 03 최유리, 04 최우선, 13/14 IOC·FOK 시장가, 15/16 IOC·FOK 최유리.
+# 12-04 실측: 캐너리 저녁 예약 시장가 매수(443670, 주문가 0)가 장중 내내 "미체결 identity 경고"로 15회 찍혔다(오탐).
+KR_PRICELESS_ORD_DVSN = {"01", "03", "04", "13", "14", "15", "16"}
+
+
+def is_priceless_order_type(order: dict[str, Any]) -> bool:
+    cd = str(order.get("ord_dvsn_cd") or "").strip()
+    name = str(order.get("ord_dvsn_name") or "")
+    return cd in KR_PRICELESS_ORD_DVSN or any(k in name for k in ("시장가", "최유리", "최우선"))
 
 
 def open_order_integrity_flags(order: dict[str, Any]) -> list[str]:
@@ -264,7 +281,7 @@ def open_order_integrity_flags(order: dict[str, Any]) -> list[str]:
     flags: list[str] = []
     if _safe_int(order.get("order_qty", order.get("qty", 0))) <= 0:
         flags.append("order_qty_zero")
-    if _safe_float(order.get("order_price", order.get("limit_price", 0))) <= 0:
+    if _safe_float(order.get("order_price", order.get("limit_price", 0))) <= 0 and not is_priceless_order_type(order):
         flags.append("order_price_zero")
     if not str(order.get("order_no") or "").strip():
         flags.append("order_no_missing")

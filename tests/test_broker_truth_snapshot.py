@@ -220,6 +220,16 @@ class BrokerTruthSnapshotTests(unittest.TestCase):
             self.assertEqual(issue["remaining_qty"], 2)
             self.assertEqual(issue["flags"], ["order_qty_zero", "order_price_zero"])
 
+    def test_kr_market_order_with_zero_price_is_not_integrity_issue(self) -> None:
+        # 12-04 실측: 캐너리 예약 시장가 매수(443670, ord_dvsn_cd 01, 주문가 0)가 미체결 identity 경고 15회 오탐
+        from runtime.broker_truth_snapshot import normalize_order
+        base = {"ticker": "443670", "side": "buy", "order_no": "0001488300", "order_qty": 45, "filled_qty": 0,
+                "remaining_qty": 45, "order_price": 0}
+        assert "integrity_flags" not in normalize_order("KR", {**base, "raw": {"ord_dvsn_cd": "01", "ord_dvsn_name": "시장가"}})
+        assert "integrity_flags" not in normalize_order("KR", {**base, "ord_dvsn_name": "최유리지정가"})
+        assert normalize_order("KR", {**base, "raw": {"ord_dvsn_cd": "00"}})["integrity_flags"] == ["order_price_zero"]
+        assert normalize_order("KR", base)["integrity_flags"] == ["order_price_zero"]       # 구분 모르면 그대로 경고
+
     def test_rejected_order_is_not_open_order(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "snapshot.json"

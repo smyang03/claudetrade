@@ -1203,6 +1203,10 @@ def _self_heal_us_exchange(ticker: str, token: str, failed_quote_exch: str):
         return None
 
 
+US_OHLC_FIX_BACKOFF_SEC = 1800
+_US_OHLC_FIX_FAIL_AT: dict[str, float] = {}
+
+
 def _get_price_us_kis(ticker: str, token: str) -> dict:
     _, quote_exch = _get_us_quote_codes(ticker, token)
     resp = _kis_get(
@@ -1243,6 +1247,10 @@ def _get_price_us_kis(ticker: str, token: str) -> dict:
             (open_price == high_price == low_price == price)
         )
     )
+    # 12-05: 보정용 일봉 조회(dailyprice)가 KIS 500을 자주 낸다(12-04 16종목). 보정은 최선 노력이라 실패해도 현재가는 그대로
+    # 쓴다 → 실패 종목은 30분간 다시 부르지 않고(백오프), 로그는 INFO로 낮춘다(진짜 경고만 남게).
+    if suspicious_ohlc and time.time() - _US_OHLC_FIX_FAIL_AT.get(ticker, 0.0) < US_OHLC_FIX_BACKOFF_SEC:
+        suspicious_ohlc = False
     if suspicious_ohlc:
         try:
             latest = _daily_ohlcv_us_kis(ticker, token, lookback_days=1)
@@ -1256,7 +1264,8 @@ def _get_price_us_kis(ticker: str, token: str) -> dict:
                     f"keys={sorted(out.keys())[:12]}"
                 )
         except Exception as e:
-            log.warning(f"KIS US 현재가 OHLC 보정 실패 [{ticker}]: {e}")
+            _US_OHLC_FIX_FAIL_AT[ticker] = time.time()
+            log.info(f"KIS US 현재가 OHLC 보정 실패 [{ticker}] — {US_OHLC_FIX_BACKOFF_SEC // 60}분 보류: {e}")
 
     if price <= 0:
         healed = _self_heal_us_exchange(ticker, token, quote_exch)

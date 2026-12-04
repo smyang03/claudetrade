@@ -2193,10 +2193,24 @@ class TelegramCommander:
     def stop(self):
         self._running = False
 
+    # 12-04 실측: api.telegram.org ConnectTimeout이 하루 6회 WARNING — 다음 폴링에서 바로 회복되는 일시 장애.
+    # 연속 실패 POLL_WARN_AFTER회부터만 WARNING(이후 10회마다), 그 전은 INFO. 대기는 5→10→…→60초 지수 증가, 성공 시 초기화.
+    POLL_WARN_AFTER = 3
+
+    @staticmethod
+    def _poll_fail_level(consecutive: int, warn_after: int = 3) -> str:
+        if consecutive < warn_after:
+            return "info"
+        return "warning" if (consecutive - warn_after) % 10 == 0 else "info"
+
     def _poll_loop(self):
+        fails = 0
         while self._running:
             try:
                 updates = self._get_updates()
+                if fails >= self.POLL_WARN_AFTER:
+                    log.info(f"[commander] 폴링 복구(연속 실패 {fails}회 뒤)")
+                fails = 0
                 for upd in updates:
                     self._offset = upd["update_id"] + 1
                     callback = upd.get("callback_query")
@@ -2220,8 +2234,10 @@ class TelegramCommander:
                         response = _handle(text, self._bot)
                         _send(response, reply_markup=_reply_markup_for_text_command(text, self._bot))
             except Exception as e:
-                log.warning(f"[commander] 폴링 오류: {mask_secrets(e)}")
-                time.sleep(5)
+                fails += 1
+                level = self._poll_fail_level(fails, self.POLL_WARN_AFTER)
+                getattr(log, level)(f"[commander] 폴링 오류(연속 {fails}회): {mask_secrets(e)}")
+                time.sleep(min(60, 5 * (2 ** min(fails - 1, 4))))
 
     def _handle_callback_query(self, callback: dict) -> None:
         callback_id = str(callback.get("id") or "")
