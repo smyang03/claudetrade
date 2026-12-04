@@ -690,7 +690,92 @@ def _official_open(ticker: str, day: str) -> float:
         return float("nan")
 
 
+AUCTION_OBS = ROOT / "data" / "shadow" / "kr_canary_auction_obs.jsonl"
+AUCTION_OBS_DEF = ("bar0900 = KIS 당일 1분봉(FHKST03010200) 09:00 봉 거래량·시가. 시가 단일가(동시호가) 체결분과 "
+                   "09:00:00~59 연속매매분이 합쳐진 값이라 동시호가 체결량의 상한 → my_share는 동시호가 대비 비중의 하한")
+
+
+def auction_obs_rows(today: str, ledger_rows: list[dict], shadow_rows: list[dict], done_keys: set,
+                     fetch_bar) -> list[dict]:
+    """12-05 커맨드센터 위임(관측 전용, 주문 로직 불변): 증액 전 저유동(L1) 시장 충격 반증 조건용.
+    오늘 체결된 캐너리 매수·매도(Y1·L1 비교군)와 오늘 진입일인 쉐도우 적격 신호에 대해 09:00 1분봉을 1회 조회해 남긴다.
+    fetch_bar(ticker) → {"vol", "open"} 또는 None(재시도 1회 뒤 실패면 null 기록, fail-open)."""
+    orders = {r.get("order_no"): r for r in ledger_rows if r.get("kind") == "order" and r.get("order_no")}
+    rule = {r["ticker"]: r.get("rule") for r in ledger_rows if r.get("kind") == "position" and r.get("rule")}
+    targets = []
+    for f in ledger_rows:
+        o = orders.get(f.get("order_no"))
+        if f.get("kind") != "fill" or not o or o.get("session") != today or not int(f.get("filled_qty") or 0):
+            continue
+        targets.append(("live", f["ticker"], f.get("side"), int(f["filled_qty"]), float(f.get("fill_price") or 0),
+                        rule.get(f["ticker"])))
+    for s in shadow_rows:
+        if s.get("qualifies") and not s.get("backfill") and str(s.get("entry_date")) == today and s.get("stock_code"):
+            targets.append(("shadow", str(s["stock_code"]), "buy", 0, 0.0, s.get("rule")))
+    out = []
+    for src, tk, side, qty, px, rl in targets:
+        key = f"{today}|{src}|{tk}|{side}"
+        if key in done_keys:
+            continue
+        done_keys.add(key)
+        bar = None
+        for _ in range(2):                              # 1회 + 재시도 1회
+            try:
+                bar = fetch_bar(tk)
+                break
+            except Exception:  # noqa: BLE001 — 관측 실패는 매매 흐름을 막지 않는다
+                bar = None
+        vol = float(bar["vol"]) if bar and bar.get("vol") is not None else None
+        op = float(bar["open"]) if bar and bar.get("open") is not None else None
+        out.append({"kind": "auction_obs", "key": key, "session": today, "source": src, "ticker": tk, "side": side,
+                    "rule": rl, "my_qty": qty, "fill_price": px, "bar0900_vol": vol,
+                    "bar0900_value_krw": round(vol * op) if vol is not None and op else None,
+                    "my_share_of_bar0900": (qty / vol) if vol and qty else None,
+                    "definition": AUCTION_OBS_DEF, "at": _now_iso()})
+    return out
+
+
+_DEFAULT_LEDGER = LEDGER
+
+
+def _record_auction_obs(kis, token) -> None:
+    if LEDGER != _DEFAULT_LEDGER:                       # 테스트가 원장 경로를 바꿔 reconcile을 부를 때 실제 KIS 조회 방지
+        return
+    try:
+        today = _today_kst().isoformat()
+        conn = {"kis": kis, "token": token}
+
+        def _bar(tk):
+            if conn["kis"] is None:                     # 대상이 있을 때만 접속
+                conn["kis"], conn["token"] = _kis()
+            df = conn["kis"]._intraday_ohlcv_kr_kis(tk, conn["token"], session_date=today, end_at=f"{today}T09:01:00")
+            if df is None or df.empty:
+                return None
+            hit = df[df["ts"].astype(str).str.contains("09:00:00")]
+            if hit.empty:
+                return None
+            row = hit.iloc[0]
+            return {"vol": float(row["volume"]), "open": float(row["open"])}
+
+        done = {r.get("key") for r in _read(AUCTION_OBS)}
+        rows = auction_obs_rows(today, _read(LEDGER), _read(SHADOW), done, _bar)
+        if rows:
+            AUCTION_OBS.parent.mkdir(parents=True, exist_ok=True)
+            with AUCTION_OBS.open("a", encoding="utf-8") as fh:
+                for r in rows:
+                    fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+            print(f"[canary] 시가 동시호가 관측 {len(rows)}건 기록(null {sum(1 for r in rows if r['bar0900_vol'] is None)})")
+    except Exception as exc:  # noqa: BLE001 — 관측 전용, fail-open
+        print(f"[canary] 시가 동시호가 관측 실패(무시): {type(exc).__name__}")
+
+
 def cmd_reconcile() -> int:
+    rc = _cmd_reconcile()
+    _record_auction_obs(None, None)
+    return rc
+
+
+def _cmd_reconcile() -> int:
     rows = _read(LEDGER)
     kis = token = None
     if unresolved_unknown_orders(rows):                  # A1: 접수 응답을 못 받은 주문을 브로커 당일 체결조회로 되짚는다
