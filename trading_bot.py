@@ -39806,7 +39806,12 @@ class TradingBot(MarketUtilsMixin, StateMixin):
             self._drain_buy_time_full_rescreen_request(market)
         # ── Tier 2 섹터 플레이 (US 전용) ───────────────────────────────────
         # Core 5 루프 완료 후, 섹터 ETF 강세 신호가 있으면 추가 진입 시도
-        if market == "US" and mode not in ("HALT", "DEFENSIVE", "CAUTIOUS_BEAR"):
+        # 12-05 운영자 결정: sector_play 끔(KR 매핑 오류·1,152 규칙 OOS 통과 0). 기본값도 꺼짐.
+        if (
+            market == "US"
+            and mode not in ("HALT", "DEFENSIVE", "CAUTIOUS_BEAR")
+            and self._runtime_bool("SECTOR_PLAY_ENABLED", False)
+        ):
             try:
                 _tier2_market_gate = self._new_buy_block_state("US", strategy="sector_play")
                 if not bool(_tier2_market_gate.get("allowed", True)):
@@ -40040,7 +40045,11 @@ class TradingBot(MarketUtilsMixin, StateMixin):
             except Exception:
                 log.exception("[Tier2 sector_play] loop error")
         # ── KR Tier 2 섹터 플레이 ───────────────────────────────────────────
-        if market == "KR" and mode not in ("HALT", "DEFENSIVE", "CAUTIOUS_BEAR"):
+        if (
+            market == "KR"
+            and mode not in ("HALT", "DEFENSIVE", "CAUTIOUS_BEAR")
+            and self._runtime_bool("SECTOR_PLAY_ENABLED", False)
+        ):
             try:
                 _kr_tier2_market_gate = self._new_buy_block_state("KR", strategy="kr_sector_play")
                 if not bool(_kr_tier2_market_gate.get("allowed", True)):
