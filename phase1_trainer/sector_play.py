@@ -62,19 +62,21 @@ SECTOR_NAMES: dict[str, str] = {
 
 # ── KR Tier 2 설정 ──────────────────────────────────────────────────────────
 # TIGER 섹터 ETF → KR Tier2 후보 종목 (Pick1 우선)
+# 12-05 KIS 상품명(CTPF1002R) 실측으로 매핑 수리 — 기존 227550=TIGER 200 산업재,
+# 139220=TIGER 200 건설, 309230=ACE 미국WideMoat동일가중이었다(트리거가 엉뚱한 ETF).
 KR_SECTOR_MAP: dict[str, list[str]] = {
-    "091160.KS": ["000660", "009150"],  # TIGER 반도체  → SK하이닉스, 삼성전기
-    "227550.KS": ["207940", "128940"],  # TIGER 헬스케어 → 삼성바이오, 한미약품
-    "139220.KS": ["105560", "055550"],  # TIGER KRX금융 → KB금융, 신한지주
-    "309230.KS": ["012450", "064350"],  # TIGER 방산    → 한화에어로스페이스, 현대로템
-    "305720.KS": ["006400", "003670"],  # TIGER 2차전지 → 삼성SDI, 포스코퓨처엠
+    "091160.KS": ["000660", "009150"],  # KODEX 반도체     → SK하이닉스, 삼성전기
+    "143860.KS": ["207940", "128940"],  # TIGER 헬스케어   → 삼성바이오, 한미약품
+    "139270.KS": ["105560", "055550"],  # TIGER 200 금융   → KB금융, 신한지주
+    "449450.KS": ["012450", "064350"],  # PLUS K방산       → 한화에어로스페이스, 현대로템
+    "305720.KS": ["006400", "003670"],  # KODEX 2차전지산업 → 삼성SDI, 포스코퓨처엠
 }
 
 KR_SECTOR_NAMES: dict[str, str] = {
     "091160.KS": "반도체",
-    "227550.KS": "헬스케어",
-    "139220.KS": "금융",
-    "309230.KS": "방산",
+    "143860.KS": "헬스케어",
+    "139270.KS": "금융",
+    "449450.KS": "방산",
     "305720.KS": "2차전지",
 }
 
@@ -262,9 +264,11 @@ def run_sector_plays(
     market_mode: str,
     digest_summary: str = "",
     max_plays: int = 2,
+    judgments_out: Optional[list] = None,
 ) -> list[dict]:
     """
     활성 섹터에서 BUY 신호 종목 목록 반환.
+    judgments_out이 주어지면 BUY·SKIP 판단 전부를 기록한다(쉐도우 평가용).
 
     Args:
         sectors:        digest context의 sectors dict
@@ -305,6 +309,7 @@ def run_sector_plays(
             judgment = evaluate_sector_play(
                 ticker, snap, etf, etf_chg, market_mode, digest_summary
             )
+            _record_judgment(judgments_out, "US", ticker, etf, etf_chg, snap, judgment)
             if judgment is None:
                 continue
             log.info(
@@ -411,9 +416,10 @@ def run_kr_sector_plays(
     market_mode: str,
     digest_summary: str = "",
     max_plays: int = 2,
+    judgments_out: Optional[list] = None,
 ) -> list[dict]:
     """
-    KR Tier2 섹터 플레이 — TIGER ETF 강세 시 on-demand 종목 판단
+    KR Tier2 섹터 플레이 — 섹터 ETF 강세 시 on-demand 종목 판단
 
     Args:
         kr_sectors:     digest context의 kr_sectors dict {etf_code: change_pct}
@@ -461,6 +467,7 @@ def run_kr_sector_plays(
             judgment = evaluate_kr_sector_play(
                 ticker, snap, etf, etf_chg, market_mode, digest_summary
             )
+            _record_judgment(judgments_out, "KR", ticker, etf, etf_chg, snap, judgment)
             if judgment is None:
                 continue
             log.info(
@@ -479,3 +486,93 @@ def run_kr_sector_plays(
                 })
 
     return results
+
+
+# ── 쉐도우 평가 (12-05 운영자: 살려서 평가 후 켤지 판단) ─────────────────────
+# 실주문은 trading_bot의 SECTOR_PLAY_ENABLED만 연다. 여기서는 판단만 기록한다.
+
+SHADOW_LEDGER = Path(__file__).resolve().parent.parent / "data" / "shadow" / "sector_play_shadow.jsonl"
+
+
+def _record_judgment(out, market, ticker, etf, etf_chg, snap, judgment) -> None:
+    if out is None:
+        return
+    j = judgment or {}
+    out.append({
+        "market": market,
+        "ticker": ticker,
+        "etf": etf,
+        "etf_chg": etf_chg,
+        "action": j.get("action") if judgment else None,
+        "confidence": j.get("confidence") if judgment else None,
+        "reason": str(j.get("reason", ""))[:200] if judgment else "",
+        "judge_ok": judgment is not None,
+        "would_buy": bool(judgment and j.get("action") == "BUY" and float(j.get("confidence") or 0) >= 0.55),
+        "snap_close": (snap or {}).get("close"),
+        "snap_change_pct": (snap or {}).get("change_pct"),
+    })
+
+
+def session_date_for(market: str, now=None) -> str:
+    """시장 현지 세션 날짜(KR=KST, US=America/New_York)."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    tz = ZoneInfo("Asia/Seoul" if market == "KR" else "America/New_York")
+    now = now or datetime.now(tz)
+    return now.astimezone(tz).date().isoformat()
+
+
+def _shadow_done(ledger: Path, market: str, session: str) -> bool:
+    if not ledger.exists():
+        return False
+    try:
+        with ledger.open(encoding="utf-8") as f:
+            for line in f:
+                if f'"session": "{session}"' in line and f'"market": "{market}"' in line:
+                    return True
+    except Exception:
+        return False
+    return False
+
+
+def run_shadow(
+    market: str,
+    sectors: dict,
+    market_mode: str,
+    digest_summary: str = "",
+    ledger: Optional[Path] = None,
+    now=None,
+    runner=None,
+    meta: Optional[dict] = None,
+) -> int:
+    """세션·시장당 1회만 판단을 돌려 원장에 남긴다(주문 없음). 반환 = 기록 행 수.
+
+    같은 세션에 이미 행이 있으면 Claude를 호출하지 않는다(사이클마다 유료 호출 방지).
+    트리거 없는 날도 'trigger' 행 하나를 남겨 중복 호출을 막고 표본 분모를 보존한다.
+    """
+    from datetime import datetime, timezone
+    if not sectors:  # digest 미준비 — 다음 사이클에 다시(빈 행으로 그날을 막지 않는다)
+        return 0
+    ledger = Path(ledger or SHADOW_LEDGER)
+    session = session_date_for(market, now)
+    if _shadow_done(ledger, market, session):
+        return 0
+    judgments: list = []
+    runner = runner or (run_kr_sector_plays if market == "KR" else run_sector_plays)
+    kw = {"kr_sectors": sectors} if market == "KR" else {"sectors": sectors}
+    try:
+        runner(market_mode=market_mode, digest_summary=digest_summary, max_plays=2,
+               judgments_out=judgments, **kw)
+        err = ""
+    except Exception as e:  # 쉐도우는 fail-open: 실주문 경로에 영향 없음
+        err = str(e)[:200]
+    at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    base = {"session": session, "market": market, "market_mode": market_mode, "at": at}
+    rows = [{"kind": "trigger", **base, "sectors": {k: v for k, v in (sectors or {}).items()},
+             "threshold": ETF_THRESHOLD, "n_judged": len(judgments), "error": err, **(meta or {})}]
+    rows += [{"kind": "judgment", **base, **j} for j in judgments]
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    with ledger.open("a", encoding="utf-8") as f:
+        for r in rows:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    return len(rows)

@@ -1141,11 +1141,12 @@ def fetch_live_context_kr() -> dict:
     log.info("  [live context] yfinance로 KR 시장 지표 수집 중...")
     # TIGER 섹터 ETF 등락률 (KR Tier2 트리거)
     kr_sector_etfs = {
-        "091160.KS": "반도체",   # TIGER 반도체
-        "227550.KS": "헬스케어", # TIGER 헬스케어
-        "139220.KS": "금융",     # TIGER KRX금융
-        "309230.KS": "방산",     # TIGER 방산&우주
-        "305720.KS": "2차전지",  # TIGER 2차전지테마
+        # 12-05 KIS 상품명 실측 수리(sector_play.KR_SECTOR_MAP과 같은 키)
+        "091160.KS": "반도체",   # KODEX 반도체
+        "143860.KS": "헬스케어", # TIGER 헬스케어
+        "139270.KS": "금융",     # TIGER 200 금융
+        "449450.KS": "방산",     # PLUS K방산
+        "305720.KS": "2차전지",  # KODEX 2차전지산업
     }
     kr_sectors = {}
     for etf_code, sector_name in kr_sector_etfs.items():

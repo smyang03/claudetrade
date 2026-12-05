@@ -198,6 +198,7 @@ from minority_report.tuner import tune
 from minority_report.postmortem import run as run_postmortem
 from phase1_trainer.digest_builder import build_breadth_summary, build_kr_digest, build_us_digest, digest_to_prompt, get_market_vol_trend
 from phase1_trainer.sector_play import run_sector_plays, run_kr_sector_plays, TIER2_SIZE_RATIO
+from phase1_trainer.sector_play import run_shadow as sector_play_run_shadow
 from strategy.momentum import signal as mom_sig, params as mom_params, diagnostics as mom_diag
 from strategy.mean_reversion import signal as mr_sig, params as mr_params
 from strategy.gap_pullback import signal as gap_sig, params as gap_params
@@ -39806,7 +39807,25 @@ class TradingBot(MarketUtilsMixin, StateMixin):
             self._drain_buy_time_full_rescreen_request(market)
         # ── Tier 2 섹터 플레이 (US 전용) ───────────────────────────────────
         # Core 5 루프 완료 후, 섹터 ETF 강세 신호가 있으면 추가 진입 시도
-        # 12-05 운영자 결정: sector_play 끔(KR 매핑 오류·1,152 규칙 OOS 통과 0). 기본값도 꺼짐.
+        # 12-05 운영자 결정: sector_play 실주문 끔(기본값도 꺼짐). 살려서 평가 후 켤지 판단 →
+        # 실주문이 꺼져 있을 때만 쉐도우 판단(세션·시장당 1회, 주문 없음)을 원장에 남긴다.
+        if (
+            market in ("US", "KR")
+            and not self._runtime_bool("SECTOR_PLAY_ENABLED", False)
+            and self._runtime_bool("SECTOR_PLAY_SHADOW_ENABLED", False)
+        ):
+            try:
+                _sp_raw = self.today_judgment.get("digest_raw", {}) or {}
+                _sp_ctx = _sp_raw.get("context") or {}
+                sector_play_run_shadow(
+                    market,
+                    _sp_ctx.get("kr_sectors" if market == "KR" else "sectors", {}) or {},
+                    mode,
+                    digest_summary=self.today_judgment.get("digest_prompt", "")[:300],
+                    meta={"digest_built_at": _sp_raw.get("built_at"), "digest_date": _sp_raw.get("date")},
+                )
+            except Exception:
+                log.exception("[sector_play shadow] error")
         if (
             market == "US"
             and mode not in ("HALT", "DEFENSIVE", "CAUTIOUS_BEAR")
