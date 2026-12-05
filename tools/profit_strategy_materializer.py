@@ -26,9 +26,10 @@ if str(ROOT) not in sys.path:
 SELECTION_DB = ROOT / "data" / "ticker_selection_log.db"
 SECTOR_PAIRS = {
     "SOXX": "091160",
-    "XLV": "227550",
-    "XLF": "139220",
-    "ITA": "309230",
+    # 12-05 KIS 상품명 실측 수리: 227550=TIGER 200 산업재, 139220=TIGER 200 건설, 309230=ACE 미국WideMoat였다
+    "XLV": "143860",  # TIGER 헬스케어
+    "XLF": "139270",  # TIGER 200 금융
+    "ITA": "449450",  # PLUS K방산
     "LIT": "305720",
 }
 CORE_SOURCE_AUTHORITY = "SHADOW_ONLY_NO_ORDER_OR_LIVE_CONFIG_EFFECT"

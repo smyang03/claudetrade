@@ -66,7 +66,7 @@ def test_sector_pulse_uses_completed_closes_and_strongest_leader() -> None:
 
     rows = sector_pulse_signals(session_date="2026-07-15", close_loader=loader)
     assert len(rows) == 1
-    assert rows[0]["ticker"] == "227550"
+    assert rows[0]["ticker"] == "143860"
     assert rows[0]["evidence"]["us_leader"] == "XLV"
     assert rows[0]["known_at"] < "2026-07-15"
 

@@ -22,9 +22,10 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 PAIRS = {
     "SOXX": "091160.KS",  # semiconductors
-    "XLV": "227550.KS",   # health care
-    "XLF": "139220.KS",   # financials
-    "ITA": "309230.KS",   # aerospace/defence
+    # 12-05 KIS 상품명 실측 수리(기존 227550·139220·309230은 산업재·건설·미국 ETF였다)
+    "XLV": "143860.KS",   # TIGER 헬스케어
+    "XLF": "139270.KS",   # TIGER 200 금융
+    "ITA": "449450.KS",   # PLUS K방산(2023-01 상장)
     "LIT": "305720.KS",   # batteries
 }
 BENCHMARK = "069500.KS"
